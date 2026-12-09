@@ -42,7 +42,7 @@ Instead of traditional dynamic emulation, the project uses the **[ps3recomp](htt
 
 ## Technology Stack
 
-- **Recompiler & Runtime:** [sp00nznet/ps3recomp](https://github.com/sp00nznet/ps3recomp) (git submodule in `ps3recomp/`, patched via `ps3recomp-patches/`)
+- **Recompiler & Runtime:** [sp00nznet/ps3recomp](https://github.com/sp00nznet/ps3recomp) (fork [kelvin-quida/ps3recomp](https://github.com/kelvin-quida/ps3recomp), branch `mlb15-recomp`, as a git submodule in `ps3recomp/`)
 - **Language:** C++ / C (MSVC on Windows x64)
 - **Build System:** CMake + Ninja
 - **Graphics:** RSX â†’ Direct3D 12
@@ -67,7 +67,6 @@ Instead of traditional dynamic emulation, the project uses the **[ps3recomp](htt
 1. **Initialize the submodule and apply the MLB 15 runtime patch:**
    ```powershell
    git submodule update --init --recursive
-   git -C ps3recomp apply ../ps3recomp-patches/mlb15-runtime.patch
    ```
 
 2. **Put your decrypted game files in `input/`** (`EBOOT.ELF`, `PARAM.SFO`).
@@ -167,5 +166,6 @@ No copyrighted game binaries, music, textures, or assets are distributed in this
 
 Original contributions in this repository are licensed under the **BSD 3-Clause License** - see [LICENSE](LICENSE).
 **ps3recomp** (MIT) retains its original notice. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
 
 
