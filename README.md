@@ -64,7 +64,7 @@ Instead of traditional dynamic emulation, the project uses the **[ps3recomp](htt
 
 ## Building
 
-1. **Initialize the submodule and apply the MLB 15 runtime patch:**
+1. **Initialize the submodule (ps3recomp fork with the MLB 15 runtime changes):**
    ```powershell
    git submodule update --init --recursive
    ```
