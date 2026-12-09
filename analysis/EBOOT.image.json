@@ -1,0 +1,16 @@
+[
+ {
+  "vaddr": "0x10000",
+  "filesz": "0xfeade8",
+  "memsz": "0xfeade8",
+  "flags": 4194309,
+  "file_offset": "0x0"
+ },
+ {
+  "vaddr": "0x1000000",
+  "filesz": "0xf1400",
+  "memsz": "0x4716e8",
+  "flags": 6291462,
+  "file_offset": "0xff0000"
+ }
+]
