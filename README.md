@@ -1,94 +1,103 @@
-# MLB 15 The Show — Static Recompilation (PS3 → Windows x64)
+# MLB 15 Recomp
 
-```
- __  __ _     ____    _  ____
-|  \/  | |   | __ )  / |/ ___|
-| |\/| | |   |  _ \  | |\___ \
-| |  | | |___| |_) | | | ___) |
-|_|  |_|_____|____/  |_||____/    R E C O M P
-```
+<p align="center">
+  <strong>An experimental native Windows x64 static recompilation project for MLB 15: The Show (PlayStation 3).</strong>
+</p>
 
-A native Windows port of **MLB 15: The Show** (PS3, `BCUS00236`) built by
-**statically recompiling** the game's PowerPC (PPU) and Cell SPU code into C/C++,
-then linking it against a high-level-emulation runtime from
-[ps3recomp](https://github.com/sp00nznet/ps3recomp). No interpreter, no JIT:
-the game's machine code becomes ordinary compiled code.
+<p align="center">
+  <img src="https://img.shields.io/badge/Platform-Windows%20x64-blue" alt="Platform: Windows x64" />
+  <img src="https://img.shields.io/badge/Language-C%2B%2B-blue" alt="Language: C++" />
+  <img src="https://img.shields.io/badge/Runtime-ps3recomp-informational" alt="Runtime: ps3recomp" />
+  <img src="https://img.shields.io/badge/Graphics-Direct3D%2012-informational" alt="Graphics: Direct3D 12" />
+  <img src="https://img.shields.io/badge/Status-Experimental-orange" alt="Status: Experimental" />
+</p>
 
-> **Status: work in progress.** The recompiled game boots through the runtime;
-> HLE coverage (NIDs, filesystem, RSX/graphics, SPU workloads) is still being filled in.
+---
 
-## How it works
+## About
 
-```
-EBOOT.BIN ──decrypt──▶ EBOOT.ELF
-                          │
-              ppu_loader / ppu_lifter
-                          ▼
-         recompiled/*.cpp   (PPU → C++)      spu/*/spu_recomp.c (SPU → C)
-                          │                           │
-                          └──────────┬────────────────┘
-                                     ▼
-              main.cpp + stubs.cpp + port_extension.cpp
-                                     ▼
-                   ps3recomp runtime (HLE: syscalls, cell*, RSX → D3D12)
-                                     ▼
-                              MLB15Recomp.exe
-```
+**MLB 15 Recomp** is an experimental, community-driven project aimed at bringing the PlayStation 3 release of *MLB 15: The Show* (`BCUS00236`) to Windows x64 via **static recompilation**.
 
-## Repository layout
+Instead of traditional dynamic emulation, the project uses the **[ps3recomp](https://github.com/sp00nznet/ps3recomp)** toolchain to translate PowerPC (Cell PPU) instructions from the original `EBOOT.ELF` into native C++, and Cell SPU programs into C, paired with an HLE runtime (syscalls, `cell*` libraries) and an RSX → Direct3D 12 graphics backend.
 
-| Path | What it is |
-|------|------------|
-| `main.cpp` | Boots the runtime and jumps into the recompiled entry point |
-| `stubs.cpp` | HLE bridges for functions the runtime doesn't cover yet |
-| `port_extension.cpp/.h` | MLB 15–specific runtime extensions |
-| `iso_vfs.c/.h` | Virtual filesystem that reads straight from the game ISO |
-| `guest_arena.h` | Guest memory arena mapped on a 4 GB boundary |
-| `analysis/` | Loader output (functions, imports, missing NIDs) and helper scripts |
-| `cmake/` | Build helpers (`PortExtensions.cmake`) |
-| `tests/` | HLE NID and port-extension tests |
-| `gamedata/` | Emulated HDD/trophy data |
-| `config.toml` | Reference project settings |
-| `Play_MLB15.bat` | Launcher |
+> [!NOTE]
+> This repository contains **only** configuration, build scripts, and native compatibility code. No original game executables, disc assets, audio, or copyrighted Sony San Diego / Sony files are included.
 
-Not tracked (generated or copyrighted): `recompiled/`, `spu/`, `spu_images/`,
-`build/`, `vfs/`, `input/`, and the `ps3recomp/` runtime checkout.
+---
+
+## Project Goals
+
+- [x] Load the decrypted `EBOOT.ELF` and extract functions, imports and segments
+- [x] Lift PPU code to C++ and SPU workloads to C
+- [x] Build and link the recompiled game against the ps3recomp runtime
+- [x] Read game files straight from the ISO through a virtual filesystem (`iso_vfs`)
+- [x] Keyboard and XInput controller mapping
+- [ ] Close the remaining missing HLE NIDs (`analysis/missing_nids.txt`)
+- [ ] Stable RSX → Direct3D 12 rendering
+- [ ] Validate full gameplay, audio and SPU workloads
+- [ ] Online / DLC behavior (stubbed)
+
+---
+
+## Technology Stack
+
+- **Recompiler & Runtime:** [sp00nznet/ps3recomp](https://github.com/sp00nznet/ps3recomp) (checked out in `ps3recomp/`)
+- **Language:** C++ / C (MSVC on Windows x64)
+- **Build System:** CMake + Ninja
+- **Graphics:** RSX → Direct3D 12
+- **Input:** XInput + keyboard
+- **Analysis tooling:** Python scripts in `analysis/`
+
+---
+
+## Requirements
+
+- **OS:** 64-bit Windows 10 or 11 with a Direct3D 12-capable GPU
+- **Toolchain:** Git, Visual Studio 2022 (Desktop development with C++), CMake, Ninja, Python 3.10+
+- **Game Files:** Your own legally obtained copy of *MLB 15: The Show (USA)*:
+  - `Title ID`: `BCUS00236`
+  - A decrypted `EBOOT.ELF` (from `EBOOT.BIN`) in `input/`
+  - The game ISO and its disc key (for the virtual filesystem)
+
+---
 
 ## Building
 
-You need to supply your own legally obtained copy of the game.
-
-1. Clone the runtime into `ps3recomp/`:
-   ```bash
+1. **Get the runtime:**
+   ```powershell
    git clone https://github.com/sp00nznet/ps3recomp.git
    ```
-2. Decrypt `EBOOT.BIN` to `input/EBOOT.ELF`.
-3. Load and lift:
-   ```bash
+
+2. **Put your decrypted game files in `input/`** (`EBOOT.ELF`, `PARAM.SFO`).
+
+3. **Load and lift the executable:**
+   ```powershell
    python ps3recomp/tools/ppu_loader.py input/EBOOT.ELF -o analysis/
-   python ps3recomp/tools/ppu_lifter.py input/EBOOT.ELF \
-       --functions analysis/EBOOT.functions.json \
-       --hle-stubs analysis/EBOOT.imports.json \
+   python ps3recomp/tools/ppu_lifter.py input/EBOOT.ELF `
+       --functions analysis/EBOOT.functions.json `
+       --hle-stubs analysis/EBOOT.imports.json `
        --output recompiled/
    ```
-4. Configure and build (MSVC + Ninja, Windows x64):
-   ```bash
+
+4. **Configure and build with CMake + Ninja:**
+   ```powershell
    cmake -B build -G Ninja -DPS3RECOMP_DIR=ps3recomp
    cmake --build build
    ```
 
-## Running
+5. **Run:**
+   ```powershell
+   $env:PS3_ISO_PATH = "C:\path\to\MLB 15 - The Show (USA).iso"
+   $env:PS3_ISO_DKEY = "<your disc key>"
+   .\Play_MLB15.bat
+   ```
 
-```bat
-set PS3_ISO_PATH=C:\path\to\MLB 15 - The Show (USA).iso
-set PS3_ISO_DKEY=<your disc key>
-Play_MLB15.bat
-```
+---
 
 ## Controls
 
 | PS3 | Keyboard | Xbox |
-|-----|----------|------|
+| --- | --- | --- |
 | D-Pad / Left stick | Arrow keys | D-Pad / Left stick |
 | Cross | Z | A |
 | Circle | X | B |
@@ -98,11 +107,55 @@ Play_MLB15.bat
 | L2 / R2 | 1 / 2 | LT / RT |
 | Start / Select | Enter / Tab | Start / Back |
 
-## Legal
+---
 
-This repository contains **no game code, assets or keys** from Sony San Diego /
-Sony. It is a toolkit for recompiling a copy of the game you own. Not
-affiliated with or endorsed by Sony Interactive Entertainment or MLB.
+## Compatibility Status
+
+| Feature | Status | Notes |
+| --- | --- | --- |
+| PPU recompilation & link | **Working** | Generated into `recompiled/` |
+| SPU recompilation | **In progress** | Workloads generated into `spu/` |
+| ISO virtual filesystem | **Working** | `iso_vfs.c` |
+| Direct3D 12 rendering | **In progress** | RSX backend in the runtime |
+| Input | **Working** | Keyboard + XInput |
+| Gameplay & A/V sync | **Not tested** | — |
+| Online / DLC | **Not tested** | — |
+
+---
+
+## Project Structure
+
+```text
+├── analysis/             # Loader output, missing NIDs, helper scripts
+├── cmake/                # Build helpers (PortExtensions.cmake)
+├── gamedata/             # Emulated HDD / trophy data
+├── tests/                # HLE NID and port-extension tests
+├── CMakeLists.txt        # Native build definition
+├── config.toml           # Project settings (reference)
+├── guest_arena.h         # Guest memory arena (4 GB aligned)
+├── iso_vfs.c / .h        # ISO-backed virtual filesystem
+├── main.cpp              # Entry point
+├── Play_MLB15.bat        # Launcher
+├── port_extension.cpp/.h # MLB 15-specific runtime extensions
+└── stubs.cpp             # HLE bridges for unimplemented functions
+```
+
+Not tracked (generated or copyrighted): `recompiled/`, `spu/`, `spu_images/`, `build/`, `vfs/`, `input/`, `ps3recomp/`.
+
+---
+
+## Contributing
+
+Contributions, missing-NID implementations, bug reports and compatibility fixes are welcome. Open an issue or pull request.
+
+---
+
+## Legal Disclaimer
+
+This is an independent, non-commercial reverse-engineering and preservation project.
+*MLB 15: The Show* is a trademark of Sony Interactive Entertainment. MLB and Major League Baseball trademarks belong to MLB Advanced Media.
+This project is not affiliated with, endorsed by, or sponsored by Sony or MLB.
+No copyrighted game binaries, music, textures, or assets are distributed in this repository. Users must supply their own legally obtained game files.
 
 ## Credits
 
