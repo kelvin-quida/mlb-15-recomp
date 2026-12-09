@@ -4,7 +4,6 @@ input/
 recompiled/
 spu/
 spu_images/
-ps3recomp/
 *.iso
 *.elf
 *.ELF
