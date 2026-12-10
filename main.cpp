@@ -43,6 +43,7 @@
 
 #ifdef _WIN32
 #include <commdlg.h>
+#include <shlobj.h>
 #endif
 
 #include <atomic>
@@ -450,6 +451,13 @@ static bool file_exists_win32(const char* p)
     return (attr != INVALID_FILE_ATTRIBUTES) && !(attr & FILE_ATTRIBUTE_DIRECTORY);
 }
 
+static bool dir_exists_win32(const char* p)
+{
+    if (!p || !*p) return false;
+    DWORD attr = GetFileAttributesA(p);
+    return (attr != INVALID_FILE_ATTRIBUTES) && (attr & FILE_ATTRIBUTE_DIRECTORY);
+}
+
 static bool pick_file_dialog(const char* title, const char* filter, char* out, DWORD out_cap)
 {
     HMODULE hComdlg = LoadLibraryA("comdlg32.dll");
@@ -470,27 +478,58 @@ static bool pick_file_dialog(const char* title, const char* filter, char* out, D
     return pGetOpenFileNameA(&ofn) != FALSE;
 }
 
-static void read_dkey_sidecar(const char* iso_path, char* out_dkey, size_t out_cap)
+static bool pick_folder_dialog(const char* title, char* out, DWORD out_cap)
 {
-    char sidecar[MAX_PATH] = {};
-    snprintf(sidecar, sizeof(sidecar), "%s", iso_path);
-    char* dot = strrchr(sidecar, '.');
-    if (dot) snprintf(dot, sizeof(sidecar) - (size_t)(dot - sidecar), ".dkey");
-    else     strncat(sidecar, ".dkey", sizeof(sidecar) - strlen(sidecar) - 1);
+    HMODULE hShell = LoadLibraryA("shell32.dll");
+    HMODULE hOle   = LoadLibraryA("ole32.dll");
+    if (!hShell || !hOle) return false;
 
-    FILE* f = fopen(sidecar, "rb");
-    if (!f) return;
-    char buf[128] = {};
-    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
-    fclose(f);
-    size_t j = 0;
-    for (size_t i = 0; i < n && j < 32 && j + 1 < out_cap; i++) {
-        char c = buf[i];
-        if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))
-            out_dkey[j++] = c;
-    }
-    out_dkey[j] = '\0';
+    typedef LPITEMIDLIST (WINAPI *PFN_SHBrowseForFolderA)(LPBROWSEINFOA);
+    typedef BOOL         (WINAPI *PFN_SHGetPathFromIDListA)(LPCITEMIDLIST, LPSTR);
+    typedef HRESULT      (WINAPI *PFN_CoInitializeEx)(LPVOID, DWORD);
+    typedef void         (WINAPI *PFN_CoTaskMemFree)(LPVOID);
+
+    auto pSHBrowseForFolderA   = reinterpret_cast<PFN_SHBrowseForFolderA>(reinterpret_cast<void*>(GetProcAddress(hShell, "SHBrowseForFolderA")));
+    auto pSHGetPathFromIDListA = reinterpret_cast<PFN_SHGetPathFromIDListA>(reinterpret_cast<void*>(GetProcAddress(hShell, "SHGetPathFromIDListA")));
+    auto pCoInitializeEx       = reinterpret_cast<PFN_CoInitializeEx>(reinterpret_cast<void*>(GetProcAddress(hOle, "CoInitializeEx")));
+    auto pCoTaskMemFree        = reinterpret_cast<PFN_CoTaskMemFree>(reinterpret_cast<void*>(GetProcAddress(hOle, "CoTaskMemFree")));
+    if (!pSHBrowseForFolderA || !pSHGetPathFromIDListA) return false;
+
+    if (pCoInitializeEx) pCoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+
+    out[0] = '\0';
+    BROWSEINFOA bi = {};
+    bi.lpszTitle = title;
+    bi.ulFlags   = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE | BIF_NONEWFOLDERBUTTON;
+    LPITEMIDLIST pidl = pSHBrowseForFolderA(&bi);
+    if (!pidl) return false;
+
+    char buf[MAX_PATH] = {};
+    BOOL ok = pSHGetPathFromIDListA(pidl, buf);
+    if (pCoTaskMemFree) pCoTaskMemFree(pidl);
+    if (!ok || !buf[0]) return false;
+    snprintf(out, out_cap, "%s", buf);
+    return true;
 }
+
+/* Normalize either <root> (containing PS3_GAME/) or <root>/PS3_GAME -> <root>. */
+static void normalize_dump_root(char* path, size_t cap)
+{
+    size_t len = strlen(path);
+    while (len > 3 && (path[len - 1] == '\\' || path[len - 1] == '/')) path[--len] = '\0';
+
+    char probe[MAX_PATH] = {};
+    snprintf(probe, sizeof(probe), "%s\\PS3_GAME", path);
+    if (dir_exists_win32(probe)) return;
+
+    const char* tail = (len >= 8) ? (path + len - 8) : nullptr;
+    if (tail && _stricmp(tail, "PS3_GAME") == 0 && (len == 8 || path[len - 9] == '\\' || path[len - 9] == '/')) {
+        if (len > 9) path[len - 9] = '\0';
+    }
+    (void)cap;
+}
+
+static char g_dump_sfo_path[MAX_PATH] = "vfs/PS3_GAME/PARAM.SFO";
 
 static void resolve_game_files_win32(const char*& eboot_arg, bool has_cli_eboot)
 {
@@ -507,18 +546,15 @@ static void resolve_game_files_win32(const char*& eboot_arg, bool has_cli_eboot)
         }
     }
 
-    char iso_buf[MAX_PATH]   = {};
-    char dkey_buf[64]        = {};
+    char dump_dir[MAX_PATH]  = {};
     char cfg_eboot[MAX_PATH] = {};
     if (FILE* f = fopen(cfg_path, "r")) {
         char line[512];
         while (fgets(line, sizeof(line), f)) {
             size_t len = strlen(line);
             while (len && (line[len - 1] == '\n' || line[len - 1] == '\r')) line[--len] = '\0';
-            if (strncmp(line, "iso_path=", 9) == 0)
-                snprintf(iso_buf, sizeof(iso_buf), "%s", line + 9);
-            else if (strncmp(line, "dkey=", 5) == 0)
-                snprintf(dkey_buf, sizeof(dkey_buf), "%s", line + 5);
+            if (strncmp(line, "dump_dir=", 9) == 0)
+                snprintf(dump_dir, sizeof(dump_dir), "%s", line + 9);
             else if (strncmp(line, "eboot_path=", 11) == 0)
                 snprintf(cfg_eboot, sizeof(cfg_eboot), "%s", line + 11);
         }
@@ -526,64 +562,73 @@ static void resolve_game_files_win32(const char*& eboot_arg, bool has_cli_eboot)
     }
 
     bool dirty = false;
-    const char* env_iso = getenv("PS3_ISO_PATH");
-    if (!env_iso || !file_exists_win32(env_iso)) {
-        if (!file_exists_win32(iso_buf)) {
-            if (file_exists_win32("E:\\mlb\\MLB 15 - The Show (USA).iso")) {
-                snprintf(iso_buf, sizeof(iso_buf), "E:\\mlb\\MLB 15 - The Show (USA).iso");
+    const char* env_vfs = getenv("PS3_VFS_ROOT");
+    const bool has_iso_env = getenv("PS3_ISO_PATH") && file_exists_win32(getenv("PS3_ISO_PATH"));
+
+    if (env_vfs && strcmp(env_vfs, "vfs") != 0 && dir_exists_win32(env_vfs)) {
+        snprintf(dump_dir, sizeof(dump_dir), "%s", env_vfs);
+        normalize_dump_root(dump_dir, sizeof(dump_dir));
+    } else if (!has_iso_env) {
+        if (!dir_exists_win32(dump_dir)) {
+            if (dir_exists_win32("vfs\\PS3_GAME\\USRDIR") && file_exists_win32("vfs\\PS3_GAME\\USRDIR\\EBOOT.ELF")) {
+                snprintf(dump_dir, sizeof(dump_dir), "vfs");
             } else {
-                printf("[launcher] Select your MLB 15: The Show (BCUS00236) PS3 ISO...\n");
-                if (pick_file_dialog("Select MLB 15: The Show (USA) PS3 ISO",
-                                     "PS3 ISO Images (*.iso)\0*.iso\0All Files (*.*)\0*.*\0",
-                                     iso_buf, sizeof(iso_buf))) {
+                printf("[launcher] Select your MLB 15: The Show (BCUS00236) PS3 dump folder (containing PS3_GAME)...\n");
+                if (pick_folder_dialog("Select MLB 15: The Show (BCUS00236) Dump Folder (containing PS3_GAME)",
+                                       dump_dir, sizeof(dump_dir))) {
+                    normalize_dump_root(dump_dir, sizeof(dump_dir));
                     dirty = true;
                 }
             }
+        } else {
+            normalize_dump_root(dump_dir, sizeof(dump_dir));
         }
-        if (file_exists_win32(iso_buf)) {
-            _putenv_s("PS3_ISO_PATH", iso_buf);
-            if (!getenv("PS3_ISO_DKEY")) {
-                if (strlen(dkey_buf) != 32) read_dkey_sidecar(iso_buf, dkey_buf, sizeof(dkey_buf));
-                if (strlen(dkey_buf) == 32) _putenv_s("PS3_ISO_DKEY", dkey_buf);
-            }
+        if (dir_exists_win32(dump_dir)) {
+            _putenv_s("PS3_VFS_ROOT", dump_dir);
         }
     }
 
+    if (dir_exists_win32(dump_dir)) {
+        char sfo_probe[MAX_PATH] = {};
+        snprintf(sfo_probe, sizeof(sfo_probe), "%s/PS3_GAME/PARAM.SFO", dump_dir);
+        for (char* p = sfo_probe; *p; p++) if (*p == '\\') *p = '/';
+        if (file_exists_win32(sfo_probe))
+            snprintf(g_dump_sfo_path, sizeof(g_dump_sfo_path), "%s", sfo_probe);
+    }
+
     if (!has_cli_eboot || !file_exists_win32(eboot_arg)) {
-        if (file_exists_win32("input\\EBOOT.ELF")) {
+        char probe_usrdir[MAX_PATH] = {};
+        char probe_root[MAX_PATH]   = {};
+        if (dir_exists_win32(dump_dir)) {
+            snprintf(probe_usrdir, sizeof(probe_usrdir), "%s\\PS3_GAME\\USRDIR\\EBOOT.ELF", dump_dir);
+            snprintf(probe_root,   sizeof(probe_root),   "%s\\EBOOT.ELF", dump_dir);
+        }
+        if (file_exists_win32(probe_usrdir)) {
+            snprintf(s_eboot_buf, sizeof(s_eboot_buf), "%s", probe_usrdir);
+            eboot_arg = s_eboot_buf;
+        } else if (file_exists_win32(probe_root)) {
+            snprintf(s_eboot_buf, sizeof(s_eboot_buf), "%s", probe_root);
+            eboot_arg = s_eboot_buf;
+        } else if (file_exists_win32("input\\EBOOT.ELF")) {
             eboot_arg = "input\\EBOOT.ELF";
         } else if (file_exists_win32(cfg_eboot)) {
             snprintf(s_eboot_buf, sizeof(s_eboot_buf), "%s", cfg_eboot);
             eboot_arg = s_eboot_buf;
         } else {
-            char near_elf[MAX_PATH] = {};
-            if (file_exists_win32(iso_buf)) {
-                snprintf(near_elf, sizeof(near_elf), "%s", iso_buf);
-                char* slash = strrchr(near_elf, '\\');
-                if (slash) snprintf(slash + 1, sizeof(near_elf) - (size_t)(slash + 1 - near_elf), "EBOOT.ELF");
-            }
-            if (file_exists_win32(near_elf)) {
-                snprintf(s_eboot_buf, sizeof(s_eboot_buf), "%s", near_elf);
-                snprintf(cfg_eboot, sizeof(cfg_eboot), "%s", near_elf);
+            printf("[launcher] EBOOT.ELF not found in dump folder; select decrypted EBOOT.ELF...\n");
+            if (pick_file_dialog("Select decrypted EBOOT.ELF (BCUS00236)",
+                                 "PS3 ELF Executable (*.ELF;*.elf)\0*.ELF;*.elf\0All Files (*.*)\0*.*\0",
+                                 cfg_eboot, sizeof(cfg_eboot))) {
+                snprintf(s_eboot_buf, sizeof(s_eboot_buf), "%s", cfg_eboot);
                 eboot_arg = s_eboot_buf;
                 dirty = true;
-            } else {
-                printf("[launcher] Select decrypted EBOOT.ELF (BCUS00236)...\n");
-                if (pick_file_dialog("Select decrypted EBOOT.ELF (BCUS00236)",
-                                     "PS3 ELF Executable (*.ELF;*.elf)\0*.ELF;*.elf\0All Files (*.*)\0*.*\0",
-                                     cfg_eboot, sizeof(cfg_eboot))) {
-                    snprintf(s_eboot_buf, sizeof(s_eboot_buf), "%s", cfg_eboot);
-                    eboot_arg = s_eboot_buf;
-                    dirty = true;
-                }
             }
         }
     }
 
     if (dirty) {
         if (FILE* f = fopen(cfg_path, "w")) {
-            if (iso_buf[0])   fprintf(f, "iso_path=%s\n", iso_buf);
-            if (dkey_buf[0])  fprintf(f, "dkey=%s\n", dkey_buf);
+            if (dump_dir[0])  fprintf(f, "dump_dir=%s\n", dump_dir);
             if (cfg_eboot[0]) fprintf(f, "eboot_path=%s\n", cfg_eboot);
             fclose(f);
         }
@@ -628,7 +673,8 @@ int main(int argc, char** argv)
         fprintf(stderr, "[rsx] WARNING: rsx_backend_init timed out after 5s!\n");
         fflush(stderr);
     }
-    ps3_iso_init(NULL, NULL);
+    if (getenv("PS3_ISO_PATH"))
+        ps3_iso_init(NULL, NULL);
 
     /* Build extensions (port_extension.h): null unless one is registered. */
     if (auto prepare = port_extension()->prepare) prepare(eboot_arg);
@@ -646,7 +692,11 @@ int main(int argc, char** argv)
 
     derive_vfs_root(eboot_arg);
     printf("[boot] VFS root: %s\n", ppu_vfs_root);
+#ifdef _WIN32
+    cellGame_init_from_paramsfo(g_dump_sfo_path);
+#else
     cellGame_init_from_paramsfo("vfs/PS3_GAME/PARAM.SFO");
+#endif
 
     ppu_recomp_register();   /* lifted function table -> address map */
     ps3_load_prx_modules();  /* this game's lifted system PRX, if it has any */
