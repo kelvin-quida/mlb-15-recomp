@@ -41,6 +41,10 @@
 #include "port_extension.h"   /* optional build extensions (PORT_EXTENSIONS) */
 #include "iso_vfs.h"
 
+#ifdef _WIN32
+#include <commdlg.h>
+#endif
+
 #include <atomic>
 #include <stdint.h>
 #include <stdio.h>
@@ -438,6 +442,155 @@ static void port_extension_stop_once(void)
     if (auto stop = port_extension()->stop) stop();
 }
 
+#ifdef _WIN32
+static bool file_exists_win32(const char* p)
+{
+    if (!p || !*p) return false;
+    DWORD attr = GetFileAttributesA(p);
+    return (attr != INVALID_FILE_ATTRIBUTES) && !(attr & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+static bool pick_file_dialog(const char* title, const char* filter, char* out, DWORD out_cap)
+{
+    HMODULE hComdlg = LoadLibraryA("comdlg32.dll");
+    if (!hComdlg) return false;
+    typedef BOOL (WINAPI *PFN_GetOpenFileNameA)(LPOPENFILENAMEA);
+    auto pGetOpenFileNameA = reinterpret_cast<PFN_GetOpenFileNameA>(
+        reinterpret_cast<void*>(GetProcAddress(hComdlg, "GetOpenFileNameA")));
+    if (!pGetOpenFileNameA) return false;
+
+    out[0] = '\0';
+    OPENFILENAMEA ofn = {};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.lpstrFilter = filter;
+    ofn.lpstrFile   = out;
+    ofn.nMaxFile    = out_cap;
+    ofn.lpstrTitle  = title;
+    ofn.Flags       = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    return pGetOpenFileNameA(&ofn) != FALSE;
+}
+
+static void read_dkey_sidecar(const char* iso_path, char* out_dkey, size_t out_cap)
+{
+    char sidecar[MAX_PATH] = {};
+    snprintf(sidecar, sizeof(sidecar), "%s", iso_path);
+    char* dot = strrchr(sidecar, '.');
+    if (dot) snprintf(dot, sizeof(sidecar) - (size_t)(dot - sidecar), ".dkey");
+    else     strncat(sidecar, ".dkey", sizeof(sidecar) - strlen(sidecar) - 1);
+
+    FILE* f = fopen(sidecar, "rb");
+    if (!f) return;
+    char buf[128] = {};
+    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+    fclose(f);
+    size_t j = 0;
+    for (size_t i = 0; i < n && j < 32 && j + 1 < out_cap; i++) {
+        char c = buf[i];
+        if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))
+            out_dkey[j++] = c;
+    }
+    out_dkey[j] = '\0';
+}
+
+static void resolve_game_files_win32(const char*& eboot_arg, bool has_cli_eboot)
+{
+    static char s_eboot_buf[MAX_PATH];
+    char cfg_path[MAX_PATH] = "mlb15_config.ini";
+    {
+        char exe_dir[MAX_PATH] = {};
+        if (GetModuleFileNameA(NULL, exe_dir, sizeof(exe_dir))) {
+            char* slash = strrchr(exe_dir, '\\');
+            if (slash) {
+                *(slash + 1) = '\0';
+                snprintf(cfg_path, sizeof(cfg_path), "%smlb15_config.ini", exe_dir);
+            }
+        }
+    }
+
+    char iso_buf[MAX_PATH]   = {};
+    char dkey_buf[64]        = {};
+    char cfg_eboot[MAX_PATH] = {};
+    if (FILE* f = fopen(cfg_path, "r")) {
+        char line[512];
+        while (fgets(line, sizeof(line), f)) {
+            size_t len = strlen(line);
+            while (len && (line[len - 1] == '\n' || line[len - 1] == '\r')) line[--len] = '\0';
+            if (strncmp(line, "iso_path=", 9) == 0)
+                snprintf(iso_buf, sizeof(iso_buf), "%s", line + 9);
+            else if (strncmp(line, "dkey=", 5) == 0)
+                snprintf(dkey_buf, sizeof(dkey_buf), "%s", line + 5);
+            else if (strncmp(line, "eboot_path=", 11) == 0)
+                snprintf(cfg_eboot, sizeof(cfg_eboot), "%s", line + 11);
+        }
+        fclose(f);
+    }
+
+    bool dirty = false;
+    const char* env_iso = getenv("PS3_ISO_PATH");
+    if (!env_iso || !file_exists_win32(env_iso)) {
+        if (!file_exists_win32(iso_buf)) {
+            if (file_exists_win32("E:\\mlb\\MLB 15 - The Show (USA).iso")) {
+                snprintf(iso_buf, sizeof(iso_buf), "E:\\mlb\\MLB 15 - The Show (USA).iso");
+            } else {
+                printf("[launcher] Select your MLB 15: The Show (BCUS00236) PS3 ISO...\n");
+                if (pick_file_dialog("Select MLB 15: The Show (USA) PS3 ISO",
+                                     "PS3 ISO Images (*.iso)\0*.iso\0All Files (*.*)\0*.*\0",
+                                     iso_buf, sizeof(iso_buf))) {
+                    dirty = true;
+                }
+            }
+        }
+        if (file_exists_win32(iso_buf)) {
+            _putenv_s("PS3_ISO_PATH", iso_buf);
+            if (!getenv("PS3_ISO_DKEY")) {
+                if (strlen(dkey_buf) != 32) read_dkey_sidecar(iso_buf, dkey_buf, sizeof(dkey_buf));
+                if (strlen(dkey_buf) == 32) _putenv_s("PS3_ISO_DKEY", dkey_buf);
+            }
+        }
+    }
+
+    if (!has_cli_eboot || !file_exists_win32(eboot_arg)) {
+        if (file_exists_win32("input\\EBOOT.ELF")) {
+            eboot_arg = "input\\EBOOT.ELF";
+        } else if (file_exists_win32(cfg_eboot)) {
+            snprintf(s_eboot_buf, sizeof(s_eboot_buf), "%s", cfg_eboot);
+            eboot_arg = s_eboot_buf;
+        } else {
+            char near_elf[MAX_PATH] = {};
+            if (file_exists_win32(iso_buf)) {
+                snprintf(near_elf, sizeof(near_elf), "%s", iso_buf);
+                char* slash = strrchr(near_elf, '\\');
+                if (slash) snprintf(slash + 1, sizeof(near_elf) - (size_t)(slash + 1 - near_elf), "EBOOT.ELF");
+            }
+            if (file_exists_win32(near_elf)) {
+                snprintf(s_eboot_buf, sizeof(s_eboot_buf), "%s", near_elf);
+                snprintf(cfg_eboot, sizeof(cfg_eboot), "%s", near_elf);
+                eboot_arg = s_eboot_buf;
+                dirty = true;
+            } else {
+                printf("[launcher] Select decrypted EBOOT.ELF (BCUS00236)...\n");
+                if (pick_file_dialog("Select decrypted EBOOT.ELF (BCUS00236)",
+                                     "PS3 ELF Executable (*.ELF;*.elf)\0*.ELF;*.elf\0All Files (*.*)\0*.*\0",
+                                     cfg_eboot, sizeof(cfg_eboot))) {
+                    snprintf(s_eboot_buf, sizeof(s_eboot_buf), "%s", cfg_eboot);
+                    eboot_arg = s_eboot_buf;
+                    dirty = true;
+                }
+            }
+        }
+    }
+
+    if (dirty) {
+        if (FILE* f = fopen(cfg_path, "w")) {
+            if (iso_buf[0])   fprintf(f, "iso_path=%s\n", iso_buf);
+            if (dkey_buf[0])  fprintf(f, "dkey=%s\n", dkey_buf);
+            if (cfg_eboot[0]) fprintf(f, "eboot_path=%s\n", cfg_eboot);
+            fclose(f);
+        }
+    }
+}
+#endif
+
 int main(int argc, char** argv)
 {
     const char* eboot_arg = (argc >= 2) ? argv[1] : "input\\EBOOT.ELF";
@@ -466,6 +619,9 @@ int main(int argc, char** argv)
 #endif
 
     printf("=== MLB 15: The Show (ps3recomp) ===\n");
+#ifdef _WIN32
+    resolve_game_files_win32(eboot_arg, argc >= 2);
+#endif
     g_rsx_ready_evt = CreateEventA(NULL, TRUE, FALSE, NULL);
     CreateThread(NULL, 4u * 1024 * 1024, frame_clock, NULL, 0, NULL);
     if (WaitForSingleObject(g_rsx_ready_evt, 5000) == WAIT_TIMEOUT) {
