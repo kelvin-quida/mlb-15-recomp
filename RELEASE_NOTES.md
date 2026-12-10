@@ -4,7 +4,7 @@ First playable experimental Windows x64 release of *MLB 15: The Show* (`BCUS0023
 
 ### Features
 
-- **runtime:** Launch directly from a decrypted PS3 game dump folder (`PS3_GAME`) with XInput/keyboard controls and a first-run Windows folder picker that saves your path in `mlb15_config.ini`
+- **runtime:** Launch from either a PS3 ISO (`iso_vfs`) or an extracted `PS3_GAME` dump folder with XInput/keyboard controls and a first-run Windows picker that saves your paths in `mlb15_config.ini`
 - **spu:** Enable full in-game SPU audio and Edge Geometry mesh processing workloads for full 3D matches
 
 ### Fixes
@@ -23,4 +23,4 @@ First playable experimental Windows x64 release of *MLB 15: The Show* (`BCUS0023
 ### Notes
 
 - **requirements:** Windows 10/11 (64-bit), a Direct3D 12 GPU, and at least 5 GB of free space on drive `C:` for the game's startup storage check
-- **getting-started:** Run `Play_MLB15.bat` (or `MLB15Recomp.exe`) and select your decrypted `MLB 15: The Show (BCUS00236)` dump folder containing `PS3_GAME` (with `PS3_GAME/USRDIR/EBOOT.ELF` inside)
+- **getting-started:** Run `Play_MLB15.bat` (or `MLB15Recomp.exe`) and choose either your `.iso` image (with `.dkey` / `EBOOT.ELF`) or your extracted `PS3_GAME` dump folder (`BCUS00236`) on first launch
