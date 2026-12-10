@@ -278,6 +278,7 @@ static DWORD WINAPI frame_clock(LPVOID)
              * present freely, so the window is not blank during boot. */
             unsigned fc = cellGcm_flip_request_count();
             if (fc != last_flip) {
+                (void)cellGcm_take_flip_pending();
                 present_guest_frame();
                 last_flip = fc;
             } else if (fc == 0) {
@@ -453,11 +454,15 @@ int main(int argc, char** argv)
     if (!getenv("PS3_HDD1_ROOT")) _putenv_s("PS3_HDD1_ROOT", "vfs\\dev_hdd1");
     if (!getenv("GCM_FLIPCB_ONTICK")) _putenv_s("GCM_FLIPCB_ONTICK", "1");
     if (!getenv("GCM_HANDLER_THREAD")) _putenv_s("GCM_HANDLER_THREAD", "1");
-    if (!getenv("GCM_PARK_GRACE_MS")) _putenv_s("GCM_PARK_GRACE_MS", "250");
+    if (!getenv("GCM_PARK_GRACE_MS")) _putenv_s("GCM_PARK_GRACE_MS", "15000");
     if (!getenv("PS3RECOMP_GCM_FLIP_PACING")) _putenv_s("PS3RECOMP_GCM_FLIP_PACING", "adaptive");
     if (!getenv("PS3RECOMP_SPURS_WORKER_WAKE")) _putenv_s("PS3RECOMP_SPURS_WORKER_WAKE", "1");
     if (!getenv("PS3RECOMP_GCM_PPU_PUT_KICK")) _putenv_s("PS3RECOMP_GCM_PPU_PUT_KICK", "1");
     if (!getenv("PS3RECOMP_GCM_SPU_PUT_KICK")) _putenv_s("PS3RECOMP_GCM_SPU_PUT_KICK", "1");
+    if (!getenv("PS3_AUDIO_BUF_MS")) _putenv_s("PS3_AUDIO_BUF_MS", "150");
+    if (!getenv("GCM_PREPARE_FLIP_ONLY")) _putenv_s("GCM_PREPARE_FLIP_ONLY", "1");
+    if (!getenv("SPURS_IDLE_PROBE")) _putenv_s("SPURS_IDLE_PROBE", "0");
+    if (!getenv("PS3RECOMP_SPURS_STORE_WAKE")) _putenv_s("PS3RECOMP_SPURS_STORE_WAKE", "1");
 #endif
 
     printf("=== MLB 15: The Show (ps3recomp) ===\n");
