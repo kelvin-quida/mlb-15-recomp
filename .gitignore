@@ -1,6 +1,7 @@
 build/
 dist/
 vfs/
+mlb15_config.ini
 input/
 recompiled/
 spu/

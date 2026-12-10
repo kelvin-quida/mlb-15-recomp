@@ -2,24 +2,8 @@
 setlocal
 cd /d "%~dp0"
 
-if not defined PS3_ISO_PATH (
-    set "PS3_ISO_PATH=E:\mlb\MLB 15 - The Show (USA).iso"
-)
 if not defined PS3_ISO_DKEY (
     set "PS3_ISO_DKEY=REDACTED_DISC_KEY"
-)
-
-if not exist "%PS3_ISO_PATH%" (
-    echo [MLB 15] ISO nao encontrada em "%PS3_ISO_PATH%".
-    echo Defina PS3_ISO_PATH ou mantenha a ISO nesse caminho.
-    pause
-    exit /b 1
-)
-if not exist "%~dp0input\EBOOT.ELF" (
-    echo [MLB 15] EBOOT.ELF nao encontrado em "%~dp0input\EBOOT.ELF".
-    echo Coloque o EBOOT.ELF descriptografado (BCUS00236) na pasta input\ antes de abrir.
-    pause
-    exit /b 1
 )
 
 echo ========================================================
@@ -33,8 +17,11 @@ echo    A / X(Xbox) = Square   ^| S / Y(Xbox) = Triangle
 echo    Q / W       = L1 / R1  ^| 1 / 2       = L2 / R2
 echo    Enter       = Start    ^| Tab         = Select
 echo ========================================================
+echo  Na primeira execucao, selecione sua ISO (.iso) e o
+echo  EBOOT.ELF descriptografado caso nao estejam na pasta.
+echo ========================================================
 echo.
 
-"%~dp0build\MLB15Recomp.exe" "%~dp0input\EBOOT.ELF" %*
+"%~dp0build\MLB15Recomp.exe" %*
 if errorlevel 1 pause
 endlocal
