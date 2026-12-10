@@ -1,31 +1,27 @@
-# MLB 15: The Show (BCUS00236) — Release Notes `0.1.0`
+# MLB 15 Recomp 0.1.0
 
-Primeira release experimental jogável da recompilação estática de **MLB 15: The Show (PS3 / BCUS00236)** para Windows x64 via `ps3recomp` + Direct3D 12.
+First experimental playable Windows x64 release of *MLB 15: The Show* (`BCUS00236`) via static recompilation (`ps3recomp` + Direct3D 12).
 
----
+### Features
 
-## Principais Melhorias e Correções
+- **runtime:** Add virtual ISO filesystem (`iso_vfs`), XInput/keyboard input mapping, and `Play_MLB15.bat` launcher for Windows x64
+- **spu:** Register full-ELF SPU audio workloads (`images 2..6`) and Edge Geometry job modules (`jobmod_204` / `jobmod_205`)
 
-### Áudio
-- **Mixagem WASAPI estável (`cellAudio`):** cadência corrigida com relógio QPC + `GetCurrentPadding` e buffer configurado (`PS3_AUDIO_BUF_MS=150`), eliminando chiados, picotes e *underruns* durante menus e partidas 3D (`187.5 blocks/s`, `underruns 0`, `holes 0+0`).
+### Fixes
 
-### Gráficos (RSX → Direct3D 12)
-- **Correção de cores estouradas/neon e ruído RGB:** suporte adequado a render targets e cubemaps offscreen (`OffCube`), aumento do pool de render targets (`MAX_OFF_RTS=512`), flush preventivo (`d3d12_flush_if_full`) e liberação adiada de recursos GPU (`d3d12_defer_release`), corrigindo o erro `DXGI_ERROR_DEVICE_REMOVED (0x887A0005)` e a iluminação de dugout/estádio.
-- **Correção de geometria explodida (Edge Geometry / SPURS) e travamentos JTS:**
-  - Ativado `SPURS_IDLE_PROBE=0` e `PS3RECOMP_SPURS_STORE_WAKE=1` para o gerenciador `Wws_Job` (`MeshJobs0`/`MeshJobs1`), impedindo que os jobs SPU sobrescrevam os buffers dinâmicos de vértices antes da conclusão do RSX.
-  - Adicionado `GCM_PREPARE_FLIP_ONLY=1`, deduplicação de *retries* em `cellGcmSetFlipImmediate` e `GCM_PARK_GRACE_MS=15000`, eliminando travamentos por *jump-park* e falhas de sincronização de flip.
-- **Otimizações de desempenho:**
-  - Cache de descritores SRV (`s_srv_cache`) reduzindo drasticamente chamadas D3D12 no prepass.
-  - Filtro O(1) para busca de render targets offscreen (`off_rt_find`).
-  - Tabelas LUT para decodificação rápida de vértices (`S1`, `SF`, `UB`) e resolução de endereços fora do loop por vértice.
+- **audio:** Pace WASAPI mixer output using QPC and `GetCurrentPadding` with `PS3_AUDIO_BUF_MS=150`, eliminating crackling, stuttering, and buffer underruns during 3D matches
+- **d3d12:** Add offscreen cubemap render target support (`OffCube`) and expand the offscreen RT pool (`MAX_OFF_RTS=512`), fixing overexposed/neon dugout and stadium lighting
+- **d3d12:** Add preventive command-list flush (`d3d12_flush_if_full`), deferred GPU resource release (`d3d12_defer_release`), and immediate draw path (`d3d12_draw_immediate`), resolving `DXGI_ERROR_DEVICE_REMOVED (0x887A0005)` crashes and 1-pixel RGB speckle noise
+- **gcm:** Enable `GCM_PREPARE_FLIP_ONLY=1`, deduplicate `cellGcmSetFlipImmediate` timeout retries, and raise `GCM_PARK_GRACE_MS=15000` to prevent premature `jump-park` FIFO resyncs
+- **spurs:** Enable `SPURS_IDLE_PROBE=0` and `PS3RECOMP_SPURS_STORE_WAKE=1` for `Wws_Job` (`MeshJobs0` / `MeshJobs1`), preventing SPU jobs from overwriting shared Edge Geometry vertex buffers while RSX is still rendering the previous frame
 
----
+### Performance
 
-## Requisitos para Executar (`dist`)
+- **d3d12:** Add an SRV descriptor cache (`s_srv_cache`) to skip redundant `CreateShaderResourceView` calls during the frame prepass
+- **d3d12:** Add an O(1) bloom-filtered lookup for offscreen render targets (`off_rt_find`)
+- **vertex-fetch:** Precompute lookup tables for big-endian `S1`, `SF`, and `UB` vertex formats and hoist `cellGcmResolveLocated` out of the per-vertex loop
 
-- **Sistema:** Windows 10/11 64-bit com GPU compatível com Direct3D 12
-- **Espaço livre:** recomenda-se manter **pelo menos 5 GB livres no drive `C:`** (o jogo verifica espaço livre em disco no boot)
-- **Arquivos do jogo (não incluídos):**
-  1. Coloque seu `EBOOT.ELF` descriptografado (de `BCUS00236`) na pasta `input/`
-  2. Tenha a ISO de *MLB 15: The Show (USA)* e ajuste `PS3_ISO_PATH` / `PS3_ISO_DKEY` se necessário (padrão configurado no `Play_MLB15.bat`)
-  3. Execute `Play_MLB15.bat`
+### Notes
+
+- **requirements:** Windows 10/11 (x64), Direct3D 12-capable GPU, and at least 5 GB of free space on drive `C:` (required by the game's boot-time storage check)
+- **game-files:** Place your own decrypted `EBOOT.ELF` (`BCUS00236`) in `input/` and set `PS3_ISO_PATH` / `PS3_ISO_DKEY` in `Play_MLB15.bat` before launching
