@@ -1,34 +1,28 @@
 # MLB 15 Recomp 0.2.0
 
-Major performance release delivering a massive in-match framerate boost in *MLB 15: The Show* (`BCUS00236`) — bringing live 3D pitching gameplay from single-digit / sub-1 FPS up to **22–24 FPS** in full-stadium pitching view and **28–51 FPS** in wide stadium and player close-up cameras (with menus and loading at **55–57 FPS**).
+Major performance update delivering a huge framerate boost in *MLB 15: The Show* (`BCUS00236`) — taking live 3D gameplay from under 1 FPS up to **22–24 FPS** in full-stadium pitching view and **28–51 FPS** in wide stadium and player close-up cameras, while menus and loading screens run at **55–57 FPS**.
 
-### SPU Job Registration & Multi-SPU Parallelism — Scaling Across 5 SPUs
+### Multi-Core SPU Scaling — Using All 5 SPU Threads
 
-- **spu (lifted job modules):** Register the lifted Sony WWS/Edge Geometry SPU job modules (`jobmod_8985f4aa5d54_eF5B8`, `jobmod_ee92bf0e6c5a_e0AD8`, `jobmod_c29ddb7247ed_e45D8`), eliminating ~24.4M/s interpreted SPU instructions during 3D stadium gameplay.
-- **spurs (idle SPU admission):** Honor `cellSpursRequestIdleSpu` (`SPURS_WKL_IDLE2`) inside `spurs_kernel_thread` so multi-SPU workloads such as `Wws_Job/MeshJobs0` and `MeshJobs1` (`maxC=5`) fan out across all 5 eligible SPU worker threads instead of serializing onto a single CPU core.
-- **spurs (per-worker wakeups):** Enable per-worker condition variable wakeups (`PS3RECOMP_SPURS_WORKER_WAKE=1`) by default to avoid thundering-herd lock contention on the SPURS scheduler.
+- **spu:** Enabled all recompiled stadium and mesh SPU job modules, eliminating slow fallback interpreter execution during 3D matches
+- **spurs:** Fixed multi-SPU job scheduling so heavy stadium, crowd, and character mesh workloads spread across all 5 SPU threads instead of bottlenecking on a single CPU core
+- **spurs:** Reduced scheduler lock contention with per-worker wakeups, keeping frame pacing smoother in busy scenes
 
-### Hardware-Accelerated SPU Math — Branchless AVX2 Round-Toward-Zero Floats
+### Hardware-Accelerated SPU Math — Faster Compute with Accurate Lighting
 
-- **spu (AVX2 + FMA codegen):** Compile lifted SPU translation units with `-O2 -mavx2 -mfma` and `SPU_FAST_FP` on x86-64.
-- **spu (exact SPU truncation):** Implement a branchless 4-wide AVX2 `f64x4` fast path for `spu_fa`/`spu_fs`/`spu_fm`/`spu_fma`/`spu_fms`/`spu_fnms` with exact round-toward-zero truncation (`& ~0x1FFFFFFFLL`), denormal flushing to `+0.0`, and extended-exponent clamping. This preserves accurate Edge Geometry 10/11-bit normal packing and player lighting while cutting SPU compute cost by over 2× compared to the generic fallback.
+- **spu:** Enabled AVX2 and FMA hardware vector instructions for all SPU workloads on x86-64 CPUs
+- **spu:** Added a fast branchless AVX2 floating-point path that preserves exact PS3 rounding behavior, keeping player skin tones, jerseys, and stadium lighting accurate while more than doubling SPU math throughput
 
-### Direct3D 12 Pipelining & GDDR6 VRAM Staging — Eliminating GPU & PCIe Stalls
+### Smoother Direct3D 12 Rendering — GPU Memory Staging & Less CPU Overhead
 
-- **d3d12 (VRAM vertex/index staging):** Mirror the used per-frame slices of `vp_vb` and `vp_ib` into `D3D12_HEAP_TYPE_DEFAULT` GDDR6 buffers via `CopyBufferRegion`, eliminating PCIe vertex-fetch stalls (GPU load in pitching view drops from 96% PCIe-stalled to ~8–27% headroom).
-- **d3d12 (double-buffered pipelining):** Remove the unconditional synchronous `wait_for_gpu()` at the start of every frame, double-buffer per-frame draw SRV regions (`DRAW_SRV_PER_FRAME`) and deferred resource releases (`defer_rel[FRAME_COUNT]`), and synchronize upload buffers per parity via `vp_parity_fence[2]`.
-- **d3d12 (shader, texture & state caching):** Add fragment-program metadata caching (`fp_meta_get` with head/mid/tail validation), O(1) PSO and sampler lookup hints (`s_pso_hint`, `s_samp_hint`), `vp_dirty` fast-path VS lookups, sampled-unit filtering (`dr->fp_sampled_mask`), constant-buffer deduplication (`vp_cb` / `vp_fpcb`), `off_ds_find` bloom filtering, 64-word `tex_csum` sampling, and redundant D3D12 state-bind elimination — cutting `render_frame` CPU time from ~20 ms/frame down to ~3 ms/frame.
+- **d3d12:** Stage per-frame vertex and index data directly into dedicated GPU VRAM instead of streaming over PCIe, freeing up the GPU and eliminating PCIe stalls
+- **d3d12:** Removed forced per-frame CPU-GPU stalls with double-buffered resource pipelining so the CPU and GPU can work in parallel
+- **d3d12:** Added shader, sampler, texture, and constant-buffer caching along with redundant state-change filtering, cutting Direct3D 12 frame recording time by ~6×
 
-### Fast Vertex Fetch & Multi-Pass Geometry Cache — Cutting Vertex Upload Overhead
+### Faster Geometry Processing — Cutting Mesh & Vertex Overhead
 
-- **vertex-fetch (all primitives + AVX2 copy):** Compile `rsx_d3d12_backend.c` with `-mavx2 -mfma`, add an inline 256-byte AVX2 vertex copy (`vp_copy256`), and route all primitive types (`TRIANGLES`, `QUADS`, `TRIANGLE_STRIP`, `TRIANGLE_FAN`, `POLYGON`, `QUAD_STRIP`) through hoisted attribute descriptors and LUT-based decoding (`vp_prep_fast_attrs` / `vp_fetch_fast`), converting indexed strips, fans, and quads to `DrawIndexedInstanced`.
-- **vertex-fetch (per-frame multi-pass draw cache):** Reuse unpacked `(vp_vb, vp_ib)` slices across consecutive submesh draws and across shadow, depth-prepass, and G-buffer passes within the same frame (validated with a guest vertex/index content fingerprint), reducing vertex upload time from ~107 ms/frame to ~12.5–15 ms/frame.
-
-### Optional Runtime Overrides
-
-- `PS3RECOMP_SPURS_WORKER_WAKE=0` — Revert SPURS workers to the shared instance condition variable.
-- `VP_NO_VRAM_STAGE=1` / `VP_SYNC=1` — Disable GDDR6 VB/IB staging or re-enable synchronous per-frame GPU waits for diagnostics.
-- `VTX_NODC=1` / `VTX_NOREUSE=1` — Disable per-frame multi-pass indexed draw caching or consecutive vertex stream reuse.
+- **vertex-fetch:** Accelerated vertex decoding across all primitive types with AVX2 256-byte copies and lookup-table conversions, converting indexed strips, fans, and quads into native indexed draws
+- **vertex-fetch:** Added a per-frame geometry cache so static stadium and player meshes aren't re-decoded multiple times across shadow, depth, and main rendering passes
 
 ---
 
