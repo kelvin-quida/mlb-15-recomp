@@ -1,4 +1,22 @@
-# MLB 15 Recomp 0.2.2
+# MLB 15 Recomp 0.2.3
+
+Daytime lighting and shadow fix for *MLB 15: The Show* (`BCUS00236`) — fixing the broken, striped, and speckled character graphics on jerseys, skin, caps, and bats during daytime matches so players render cleanly under sunlight just like in night games.
+
+### Clean Players in Daytime Matches — Fixing Striped Jerseys, Faces & Skin
+
+- **On-Field & Dugout Sunlight:** Fixed an issue where daytime matches rendered jagged light and dark stripes and speckles across player uniforms, arms, faces, caps, and bats wherever direct sunlight hit them
+- **d3d12 (sun shadow map):** Fixed depth-only shadow passes that reused the same memory address for color and depth with color writes masked off (`cmask = 0`), ensuring daytime sun shadow maps render into a real depth buffer instead of leaving player shaders sampling uninitialized video memory noise
+- **d3d12 (depth-only pass cleanup):** Restored the backbuffer render target and depth buffer properly whenever a frame batch ends on a depth-only pass
+
+### Smoother Shadows, Reflections & Lighting Math — Fixing Shadow Acne and Color Glitches
+
+- **d3d12 (shadow bias / polygon offset):** Added hardware polygon offset support (`SET_POLY_OFFSET_*`, scale factor, and half-LSB bias conversion) and Z16 depth clear decoding so shadows apply clean depth bias without self-shadowing artifacts
+- **d3d12 (stadium reflections & blending):** Expanded GPU cubemap support from 4 to 16 texture units and added constant blend factor support (`SET_BLEND_COLOR` / `_COLOR2`) for accurate environment reflections and blended surfaces
+- **shaders (fragment math safety):** Added NaN-safe guards for logarithm, power, and normalization instructions (`LG2`, `POW`, `NRM`), implemented missing fragment instructions (`DST`, `LIT`, `DP2A`, `RFL`, `STR`, `SFL`), and enabled `SRC2` absolute-value modifiers to prevent invalid math values from causing overexposed or discolored spots
+
+---
+
+## MLB 15 Recomp 0.2.2
 
 UI rendering fix for *MLB 15: The Show* (`BCUS00236`) — fixing broken menu screens where background artwork, item cards, and glow effects spilled outside their frames and overlapped nearby buttons and text.
 
