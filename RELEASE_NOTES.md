@@ -1,4 +1,31 @@
-# MLB 15 Recomp 0.2.0
+# MLB 15 Recomp 0.2.1
+
+Stability, mesh-integrity, and visual-accuracy update for *MLB 15: The Show* (`BCUS00236`), fixing broken triangle streams, crowd mipmapping, depth/shadow textures, auto-exposure luminance feedback, and SPURS multi-workload scheduling.
+
+### Mesh & Geometry Integrity — Fixing Broken Triangle Streams and Cache Collisions
+
+- **d3d12 (triangle batch merging):** Fixed `BEGIN/END` triangle stream merging in `d3d12_draw_indexed` when the per-frame indexed draw cache (`s_ix_dc`) is active. Previously, taking a non-contiguous cache hit or missing mid-stream on 256-index batches (`256 % 3 != 0`) shifted subsequent triangles out of phase, causing holes ("Swiss-cheese" corruption) in meshes. Live runs now bypass stale cache hits, and cached runs re-upload contiguously if a batch falls out of sequence.
+- **d3d12 (indexed draw cache):** Expanded the per-frame indexed draw cache (`IX_DC_SIZE`) by 8× (from `4,096` to `32,768` entries) to prevent cache collisions across dense stadium and player geometry.
+
+### Crowd & Shader Visual Fixes — GPU Mipmap Chains, Depth Sampling, and Sentinel Constants
+
+- **d3d12 (GPU-rendered mipmaps):** Added `OffMip` mip-chain assembly (`off_mip_find_chain` / `off_mip_get`, up to 10 levels) to combine contiguous half-size offscreen render targets (such as the `512→256→128→64→32` stadium crowd billboard atlas) into a single mipmapped D3D12 texture when mip filtering is enabled, reducing crowd aliasing and shimmer.
+- **d3d12 (depth & shadow formats):** Expanded shadow-compare detection and guest texture upload/binding support from `0x90`–`0x91` to `0x90`–`0x93` (`DEPTH24_D8` and `DEPTH16` / `_FLOAT` formats).
+- **d3d12 (viewports & scissors):** Allowed `1×1` offscreen viewports (up to `4096×4096`) and clamped scissor rectangles to render-target bounds so tiny downsample passes render reliably without fallback or out-of-bounds scissors.
+- **rsx-fp (fragment constants):** Updated `rsx_fp_sanitize_constant_word` to preserve valid finite sentinel floats up to `FLT_MAX` (`3.4028235e38f`) instead of zeroing values above `3.0e38f`, while still zeroing `NaN` and clamping `±Inf` to `±3.0e38f` so distance checks stay accurate without `Inf * 0 = NaN` white-fill artifacts.
+
+### Zero-Stall Auto-Exposure Readback — Live 1×1 Luminance Feedback
+
+- **d3d12 (1×1 MAIN-RAM readback):** Added frame-pipelined readback buffers (`s_tiny_rb`) for IO-mapped `1×1` `R8G8B8A8_UNORM` offscreen render targets (`cellGcmResolveIO`), writing big-endian `A8R8G8B8` pixel values back to guest memory on the matching frame slot without stalling the GPU so CPU-side auto-exposure queries read live brightness data.
+
+### SPURS Multi-Workload Stability — Preventing False Preemption and Empty Re-Entries
+
+- **spu (workload selection poll):** Fixed `cellSpursKernelSelectWorkload` (`SPURS_PM_SELECT_WORKLOAD_LS`) to return the active `wklCurrentId` read from SPU Local Store (`0x1DC`–`0x1DF`) instead of hardcoded `0`, stopping non-zero workloads (`wid != 0`, such as `wwsjob` `cellSpursModulePollStatus`) from falsely treating every poll as a preemption.
+- **spurs (idle SPU admission):** Guarded `cellSpursRequestIdleSpu` (`idle_admit`) with `ready > 0` and re-checked `ready` / `signal` / `flag` state inside `spu_lockline_lock()` under real admission so SPU workers do not repeatedly re-enter finished workloads while the PPU resets them.
+
+---
+
+## MLB 15 Recomp 0.2.0
 
 Major performance update delivering a huge framerate boost in *MLB 15: The Show* (`BCUS00236`) — taking live 3D gameplay from under 1 FPS up to **22–24 FPS** in full-stadium pitching view and **28–51 FPS** in wide stadium and player close-up cameras, while menus and loading screens run at **55–57 FPS**.
 
