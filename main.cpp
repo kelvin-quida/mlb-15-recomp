@@ -123,6 +123,8 @@ int      cellGcm_take_flip_pending(void);
 void     cellGcm_rsx_process_fifo(void);      /* drain get -> put */
 void     cellGcm_fifo_kick_wait(unsigned ms); /* idle wait, woken by a kick */
 unsigned cellGcm_flip_request_count(void);
+extern void (*g_gcm_resync_diag_hook)(const char* why, uint32_t getoff, uint32_t put);
+void     cellSpurs_diag_dump(const char* why, uint32_t getoff, uint32_t put);
 }
 
 /* ---------------------------------------------------------------------------
@@ -943,6 +945,7 @@ int main(int argc, char** argv)
     if (!getenv("GCM_PREPARE_FLIP_ONLY")) _putenv_s("GCM_PREPARE_FLIP_ONLY", "1");
     if (!getenv("SPURS_IDLE_PROBE")) _putenv_s("SPURS_IDLE_PROBE", "0");
     if (!getenv("PS3RECOMP_SPURS_STORE_WAKE")) _putenv_s("PS3RECOMP_SPURS_STORE_WAKE", "1");
+    if (!getenv("PS3RECOMP_SPU_LOCKED_LLAR")) _putenv_s("PS3RECOMP_SPU_LOCKED_LLAR", "1");
 #endif
 
     printf("=== MLB 15: The Show (ps3recomp) ===\n");
@@ -984,6 +987,7 @@ int main(int argc, char** argv)
     ppu_recomp_register();   /* lifted function table -> address map */
     ps3_load_prx_modules();  /* this game's lifted system PRX, if it has any */
     ppu_hle_init();          /* firmware import NID -> HLE handlers */
+    g_gcm_resync_diag_hook = cellSpurs_diag_dump;
     ppu_sysprx_register();   /* boot-critical CRT */
     ppu_fs_register();       /* cellFs over the game directory */
     mlb_register_stubs();    /* MLB 15 NID bridges & stubs */
