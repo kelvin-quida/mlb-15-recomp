@@ -1,4 +1,19 @@
-# MLB 15 Recomp 0.2.5
+# MLB 15 Recomp 0.2.6
+
+Transition & camera clipping fix for *MLB 15: The Show* (`BCUS00236`) — eliminating the blurry orange dirt screen flash that appeared at the start of matches and after broadcast presentations such as the *MLB 15: The Show* logo, starting lineup, and defensive lineup screens.
+
+### Clean Match & Broadcast Transitions — No More Blurry Orange Screen Flash
+
+- **Why an Orange Blurred Screen Used to Flash Between Cuts:** During brief camera cuts at the start of a game or right after broadcast overlays (*MLB 15: The Show* logo, starting lineup, and defensive lineup), the game parks the 3D camera below/behind the near clip plane looking directly into the infield dirt (`op017`). On PS3 hardware, geometry closer than the camera's near clip plane is clipped away cleanly, leaving those transition frames black.
+- **d3d12 (near/far depth clipping):** Enabled `RasterizerState.DepthClipEnable` across the Direct3D 12 3D rendering pipelines (`vp_get_fp_pso`, `init_d3d12`, and `compile_vp`). Previously, `DepthClipEnable` defaulted to disabled (`FALSE`), causing behind-the-camera ground geometry to be clamped onto `z = 0.0` and stretched blurry across the entire screen instead of being clipped.
+
+### Accurate PS3 Depth Clamp Control — Preserving Shadows & Scene Geometry
+
+- **rsx / d3d12 (`NV4097_SET_ZMIN_MAX_CONTROL`):** Implemented tracking for RSX register `0x1D78` (`cellGcmSetZMinMaxControl`) so normal 3D scenes clip against the near and far planes by default (`0x00000001`), while passes that explicitly request depth clamping (such as shadow-map pancaking) disable near/far clipping per draw via the pipeline cache key (`PS3RECOMP_DEPTH_CLIP=0` remains available as a diagnostic override).
+
+---
+
+## MLB 15 Recomp 0.2.5
 
 In-match stability fix for *MLB 15: The Show* (`BCUS00236`) — resolving mid-game freezes during live 3D matches and stadium rendering caused by multi-SPU job contention and dropped graphics-queue sync commands.
 
