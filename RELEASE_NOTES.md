@@ -1,4 +1,21 @@
-# MLB 15 Recomp 0.2.8
+# MLB 15 Recomp 0.2.9
+
+Mid-game freeze and graphics-queue synchronization fix for *MLB 15: The Show* (`BCUS00236`) — preventing matches from permanently locking up while queuing or waiting on frame flips (`DisplayFlip`), frame fences, and RSX command-buffer jumps (`jump-park`).
+
+### No More Random Mid-Game Freezes — Fixing Missed Frame-Flip Completions
+
+- **Why the Game Could Suddenly Lock Up Mid-Match:** During gameplay, the game checks whether its next frame flip has finished before patching the graphics queue for the next frame. Previously, when the game reset flip status and submitted or retried a flip on the same display buffer index (such as initial buffer `0`, or during a retry after the previous flip request was already picked up), `cellGcmSetFlipImmediate` could treat the request as a duplicate and ignore it—leaving the game waiting forever for a flip completion callback (`FlipHandler`) that never arrived.
+- **Only Skip True In-Flight Duplicate Flips:** `cellGcmSetFlipImmediate` now skips a flip only when a direct or FIFO flip is actually still pending completion, so same-buffer flips and timeout retries always arm properly and complete on schedule.
+
+### Keeping Frame Fences & GPU Notifications in Lockstep — Preventing Missed Sync Signals
+
+- **Why Out-of-Order Notifications Stalled the Next Frame:** After each frame is queued, the graphics processor updates a reference counter (`ctrl->ref`) and triggers a user notification (`USER_COMMAND`) so the game knows that frame is ready. Under fast polling or after a `jump-park` FIFO recovery, notifications could either fire before their matching reference number reached memory, get overwritten in memory by a newer frame before the waiting thread woke up, or drop consecutive commands.
+- **Strict FIFO Ordering & Guaranteed Visibility Window:** Queued `USER_COMMAND` notifications now wait in strict order (`s_ucmd_q`) until their preceding `SET_REFERENCE` value lands in `ctrl->ref` (both during normal FIFO execution and during `jump-park` resync recovery), never overwrite consecutive commands, and keep each notified reference value visible long enough (`3 ms` after a user notification, `1 ms` otherwise) under shared locking with immediate event wakeup (`s_gcm_intr_ev`) so the game never misses a frame sync signal.
+- **Automated Regression Coverage:** Added `test_gcm_flip_ref_sync` covering same-buffer flips, retry re-arming, multi-command `SET_REFERENCE`/`USER_COMMAND` ordering, reference poll visibility windows, and `jump-park` FIFO resync ordering.
+
+---
+
+## MLB 15 Recomp 0.2.8
 
 Second-match and post-exit rendering fix for *MLB 15: The Show* (`BCUS00236`) — fixing graphical corruption that appeared after exiting a match and starting another one, including chrome/rainbow player models and garbled or flashing blocks during 3D broadcast transitions.
 
