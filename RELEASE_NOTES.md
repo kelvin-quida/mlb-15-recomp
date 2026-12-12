@@ -1,4 +1,17 @@
-# MLB 15 Recomp 0.2.1
+# MLB 15 Recomp 0.2.2
+
+UI rendering fix for *MLB 15: The Show* (`BCUS00236`) — fixing broken menu screens where background artwork, item cards, and glow effects spilled outside their frames and overlapped nearby buttons and text.
+
+### Clean Menu Cards & Tabs — Fixing Overlapping Artwork and UI Bleed
+
+- **d3d12 (scissor clipping):** Implemented per-draw hardware scissor clipping (`NV4097_SET_SCISSOR_HORIZONTAL` / `NV4097_SET_SCISSOR_VERTICAL`) so textures, card gradients, and previews stay strictly inside their intended UI panels instead of stretching across the screen
+- **Main Menu — Game Modes:** Fixed the oversized outfield-wall artwork from the *Diamond Dynasty* tile that previously spilled over the top menu tabs (`LOCKER`) and clipped the *Diamond Dynasty*, *Mini Modes*, and *Road to the Show* titles
+- **Locker — Inventory:** Fixed the misaligned item preview card, bleeding diagonal header banner, and bright yellow/white card glow blocks that previously covered item names, stats, and adjacent equipment tiles
+- **d3d12 (draw batching):** Prevented adjacent draw calls from being merged together when their scissor clip bounds differ, ensuring each UI element keeps its own clip box
+
+---
+
+## MLB 15 Recomp 0.2.1
 
 Visual quality and stability update for *MLB 15: The Show* (`BCUS00236`) — fixing broken 3D models with missing triangles, shimmering stadium crowds, shadow/depth and lighting glitches, and multi-core SPU scheduling hiccups.
 
