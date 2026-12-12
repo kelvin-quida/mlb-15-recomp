@@ -1,4 +1,21 @@
-# MLB 15 Recomp 0.2.7
+# MLB 15 Recomp 0.2.8
+
+Second-match and post-exit rendering fix for *MLB 15: The Show* (`BCUS00236`) — fixing graphical corruption that appeared after exiting a match and starting another one, including chrome/rainbow player models and garbled or flashing blocks during 3D broadcast transitions.
+
+### Clean Second-Match Players & Broadcast Presentations — No More Chrome Models or Transition Blocks
+
+- **Why the Second Match Used to Glitch After Exiting the First:** Playing a full match allocates hundreds of offscreen surfaces (player lighting cubemaps, stadium reflections, crowd mipmap atlases, and depth targets). Previously, exiting Match 1 left those surfaces sitting in the offscreen and shader caches. When Match 2 started, the pools filled up and began evicting live Match 2 targets instead of the oldest unused ones from Match 1—making player shaders sample stale video memory (chrome/rainbow colors) and producing corrupted blocks in 3D presentation scenes.
+- **Larger Graphics Pools & Least-Recently-Used (LRU) Cleanup:** Doubled the offscreen surface, texture, and shader cache capacities (`MAX_OFF_RTS`, `MAX_OFF_CUBES`, `MAX_OFF_MIPS`, `MAX_OFF_DS`, `VP_TEX_SLOTS`, `VP_VS_CACHE`, `VP_FP_CACHE`) and replaced slot eviction with true LRU tracking so active second-match assets stay intact while old unused Match 1 entries are retired first.
+
+### Safer Memory Recycling & Transition Handling — Preventing Flicker and Stale Screen Overlays
+
+- **Automatic Cleanup on Memory Unmaps & 2D Blits:** Connected `cellGcmSys` IO memory unmaps and RSX 2D blits (`NV3089`/`NV308A`/`NV309E`) to the Direct3D 12 backend so recycled buffers are invalidated cleanly across match transitions without disrupting active tiled render targets mid-frame (preventing screen flicker).
+- **Full-Span Texture & Screen-Copy Validation:** Updated texture checksums and the `s_screen_copy` / `s_subvp` transition fallbacks to inspect the entire guest memory span—covering all 6 cubemap faces and complete mipmap pyramids—so transition artwork and player textures aren't mistakenly replaced by previous-frame captures.
+- **Safe Deferred Cleanup of Shaders & Upload Buffers:** Retired Direct3D 12 pipeline states (`VP_FP_CACHE`), per-draw vertex programs (`VP_VS_CACHE`), and overflow upload buffers are now kept in-place by index and released only after GPU work finishes.
+
+---
+
+## MLB 15 Recomp 0.2.7
 
 Match-exit loading screen fix for *MLB 15: The Show* (`BCUS00236`) — eliminating the bright yellow frame with a flat olive-green baseball field that flashed right after choosing **Exit** from a match before returning to the main menu.
 
