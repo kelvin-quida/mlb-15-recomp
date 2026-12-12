@@ -1,4 +1,21 @@
-# MLB 15 Recomp 0.2.6
+# MLB 15 Recomp 0.2.7
+
+Match-exit loading screen fix for *MLB 15: The Show* (`BCUS00236`) — eliminating the bright yellow frame with a flat olive-green baseball field that flashed right after choosing **Exit** from a match before returning to the main menu.
+
+### Clean Match Exit Transitions — No More Bright Yellow Field Flash
+
+- **Why a Bright Yellow Baseball-Field Frame Used to Flash on Exit:** When exiting a match back to the main menu, the game frees its 3D stadium buffers and switches to a simple 2-draw loading screen (a fullscreen background image plus the spinning baseball icon). Because the loading screen's background texture reused the same memory offset where the match's 3D depth buffer used to live, the renderer mistook that leftover depth buffer for a color texture and ran its depth-to-color debug/conversion shader—painting cleared depth as solid `#FFFF00` yellow and the top-down stadium geometry as olive green.
+- **d3d12 (depth-to-color conversion guard):** Restricted `ds_convert` depth-to-color reinterpretation strictly to `A8R8G8B8` (`0x85`) textures backed by a depth surface written in the current frame (`present_epoch`), preventing leftover match depth buffers from overwriting loading-screen artwork or compressed DXT textures.
+
+### Safer Video Memory Reuse — Preventing Stale Match Buffers From Corrupting Menus & Loading Screens
+
+- **rsx / d3d12 (`LOCAL` vs `MAIN` surface tracking & memory invalidation):** Added RSX context-DMA tracking (`NV4097_SET_CONTEXT_DMA_COLOR_*` and `NV4097_SET_CONTEXT_DMA_ZETA`) so render targets and depth buffers are matched by both memory space (`LOCAL` VRAM vs `MAIN` host memory) and offset instead of raw offset alone.
+- **Stale Render Target Cleanup Without Hurting Stadium Caches:** Old `OffDS` and `OffRT` surfaces are now invalidated automatically when overwritten by color writes, compressed DXT textures, or CPU/DMA memory uploads (via sparse guest-memory checksum checks), while long-lived stadium cubemaps and crowd mipmap atlases stay cached across frames.
+- **Screen-Copy Fallback Guard:** Restricted the `1280x720` `s_screen_copy` reflection fallback to `A8R8G8B8` surfaces that are either display buffers or empty in guest memory, ensuring real fullscreen loading screens are never replaced by the previous frame.
+
+---
+
+## MLB 15 Recomp 0.2.6
 
 Transition & camera clipping fix for *MLB 15: The Show* (`BCUS00236`) — eliminating the blurry orange dirt screen flash that appeared at the start of matches and after broadcast presentations such as the *MLB 15: The Show* logo, starting lineup, and defensive lineup screens.
 
