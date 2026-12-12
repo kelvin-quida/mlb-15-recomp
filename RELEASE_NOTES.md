@@ -1,27 +1,27 @@
 # MLB 15 Recomp 0.2.1
 
-Stability, mesh-integrity, and visual-accuracy update for *MLB 15: The Show* (`BCUS00236`), fixing broken triangle streams, crowd mipmapping, depth/shadow textures, auto-exposure luminance feedback, and SPURS multi-workload scheduling.
+Visual quality and stability update for *MLB 15: The Show* (`BCUS00236`) — fixing broken 3D models with missing triangles, shimmering stadium crowds, shadow/depth and lighting glitches, and multi-core SPU scheduling hiccups.
 
-### Mesh & Geometry Integrity — Fixing Broken Triangle Streams and Cache Collisions
+### Solid Player & Stadium Models — Fixing Missing Triangles and Mesh Holes
 
-- **d3d12 (triangle batch merging):** Fixed `BEGIN/END` triangle stream merging in `d3d12_draw_indexed` when the per-frame indexed draw cache (`s_ix_dc`) is active. Previously, taking a non-contiguous cache hit or missing mid-stream on 256-index batches (`256 % 3 != 0`) shifted subsequent triangles out of phase, causing holes ("Swiss-cheese" corruption) in meshes. Live runs now bypass stale cache hits, and cached runs re-upload contiguously if a batch falls out of sequence.
-- **d3d12 (indexed draw cache):** Expanded the per-frame indexed draw cache (`IX_DC_SIZE`) by 8× (from `4,096` to `32,768` entries) to prevent cache collisions across dense stadium and player geometry.
+- **d3d12:** Fixed a geometry batching bug where multi-part 3D models could lose triangle alignment when reusing cached mesh data, eliminating "Swiss-cheese" holes and missing faces on players and stadium geometry
+- **d3d12:** Increased the per-frame geometry cache size by 8× so dense stadium scenes can cache far more objects per frame without collisions
 
-### Crowd & Shader Visual Fixes — GPU Mipmap Chains, Depth Sampling, and Sentinel Constants
+### Cleaner Crowds, Shadows & Lighting — Fixing Shimmer, Depth & White-Pixel Glitches
 
-- **d3d12 (GPU-rendered mipmaps):** Added `OffMip` mip-chain assembly (`off_mip_find_chain` / `off_mip_get`, up to 10 levels) to combine contiguous half-size offscreen render targets (such as the `512→256→128→64→32` stadium crowd billboard atlas) into a single mipmapped D3D12 texture when mip filtering is enabled, reducing crowd aliasing and shimmer.
-- **d3d12 (depth & shadow formats):** Expanded shadow-compare detection and guest texture upload/binding support from `0x90`–`0x91` to `0x90`–`0x93` (`DEPTH24_D8` and `DEPTH16` / `_FLOAT` formats).
-- **d3d12 (viewports & scissors):** Allowed `1×1` offscreen viewports (up to `4096×4096`) and clamped scissor rectangles to render-target bounds so tiny downsample passes render reliably without fallback or out-of-bounds scissors.
-- **rsx-fp (fragment constants):** Updated `rsx_fp_sanitize_constant_word` to preserve valid finite sentinel floats up to `FLT_MAX` (`3.4028235e38f`) instead of zeroing values above `3.0e38f`, while still zeroing `NaN` and clamping `±Inf` to `±3.0e38f` so distance checks stay accurate without `Inf * 0 = NaN` white-fill artifacts.
+- **d3d12:** Combined multi-resolution stadium crowd textures generated on the GPU into proper mipmap chains, reducing shimmering and aliasing on distant crowd stands
+- **d3d12:** Expanded support for PS3 depth and shadow texture formats so shadow maps and depth-based effects sample properly
+- **d3d12:** Fixed tiny downscale passes (down to 1×1 pixels) and clamped rendering bounds cleanly so post-processing effects aren't skipped or clipped
+- **shaders:** Fixed shader constant handling so maximum-range distance values stay intact instead of turning into zeros, while still filtering invalid values that could cause saturated white pixel glitches
 
-### Zero-Stall Auto-Exposure Readback — Live 1×1 Luminance Feedback
+### Natural Auto-Exposure — Live Brightness Feedback Without Stuttering
 
-- **d3d12 (1×1 MAIN-RAM readback):** Added frame-pipelined readback buffers (`s_tiny_rb`) for IO-mapped `1×1` `R8G8B8A8_UNORM` offscreen render targets (`cellGcmResolveIO`), writing big-endian `A8R8G8B8` pixel values back to guest memory on the matching frame slot without stalling the GPU so CPU-side auto-exposure queries read live brightness data.
+- **d3d12:** Added stall-free GPU-to-CPU readback for the game's 1×1 brightness measurement target, allowing in-game auto-exposure and lighting adjustments to read live scene brightness without freezing the renderer
 
-### SPURS Multi-Workload Stability — Preventing False Preemption and Empty Re-Entries
+### Smoother Multi-Core SPU Scheduling — Fixing False Interruptions & Stalls
 
-- **spu (workload selection poll):** Fixed `cellSpursKernelSelectWorkload` (`SPURS_PM_SELECT_WORKLOAD_LS`) to return the active `wklCurrentId` read from SPU Local Store (`0x1DC`–`0x1DF`) instead of hardcoded `0`, stopping non-zero workloads (`wid != 0`, such as `wwsjob` `cellSpursModulePollStatus`) from falsely treating every poll as a preemption.
-- **spurs (idle SPU admission):** Guarded `cellSpursRequestIdleSpu` (`idle_admit`) with `ready > 0` and re-checked `ready` / `signal` / `flag` state inside `spu_lockline_lock()` under real admission so SPU workers do not repeatedly re-enter finished workloads while the PPU resets them.
+- **spu:** Fixed SPU workload status polling so secondary SPU jobs properly know they are still active instead of thinking they were interrupted on every check
+- **spurs:** Prevented idle SPU worker threads from re-entering finished workloads while the CPU is resetting them, keeping multi-core stadium and mesh processing stable
 
 ---
 
