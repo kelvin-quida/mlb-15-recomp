@@ -700,6 +700,222 @@ static void resolve_game_files_win32(const char*& eboot_arg, bool has_cli_eboot)
         }
     }
 }
+
+static void ensure_dir_recursive_win32(const char* dir)
+{
+    if (!dir || !*dir) return;
+    char tmp[1024];
+    snprintf(tmp, sizeof(tmp), "%s", dir);
+    char* p = tmp;
+    if (p[0] && p[1] == ':') p += 2;
+    while (*p == '\\' || *p == '/') p++;
+    for (; *p; p++) {
+        if (*p == '\\' || *p == '/') {
+            char saved = *p;
+            *p = '\0';
+            CreateDirectoryA(tmp, NULL);
+            *p = saved;
+        }
+    }
+    CreateDirectoryA(tmp, NULL);
+}
+
+static int64_t host_file_size_win32(const char* path)
+{
+    if (!path || !*path) return -1;
+    WIN32_FILE_ATTRIBUTE_DATA fad = {};
+    if (!GetFileAttributesExA(path, GetFileExInfoStandard, &fad)) return -1;
+    if (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) return -1;
+    return (int64_t)(((uint64_t)fad.nFileSizeHigh << 32) | (uint64_t)fad.nFileSizeLow);
+}
+
+static int64_t src_file_size_ps3_game(const char* dump_root, const char* rel)
+{
+    if (ps3_iso_is_active()) {
+        char gpath[1024];
+        snprintf(gpath, sizeof(gpath), "/dev_bdvd/PS3_GAME/%s", rel);
+        uint64_t sz = 0;
+        int is_dir = 0;
+        if (ps3_iso_stat(gpath, &sz, &is_dir) == 0 && !is_dir)
+            return (int64_t)sz;
+        return -1;
+    }
+    if (dump_root && dump_root[0]) {
+        char spath[1024];
+        snprintf(spath, sizeof(spath), "%s/PS3_GAME/%s", dump_root, rel);
+        return host_file_size_win32(spath);
+    }
+    return -1;
+}
+
+static bool copy_ps3_game_file(const char* dump_root, const char* rel,
+                               const char* dst_path, int64_t expected_size)
+{
+    const size_t kBufSize = 1024 * 1024;
+    void* buf = malloc(kBufSize);
+    if (!buf) return false;
+
+    char tmp_path[1024];
+    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", dst_path);
+
+    FILE* out = fopen(tmp_path, "wb");
+    if (!out) {
+        free(buf);
+        return false;
+    }
+
+    bool ok = false;
+    uint64_t written = 0;
+    if (ps3_iso_is_active()) {
+        char gpath[1024];
+        snprintf(gpath, sizeof(gpath), "/dev_bdvd/PS3_GAME/%s", rel);
+        int iso_fd = ps3_iso_open(gpath);
+        if (iso_fd > 0) {
+            ok = true;
+            while (written < (uint64_t)expected_size) {
+                uint64_t rem = (uint64_t)expected_size - written;
+                uint64_t chunk = (rem < kBufSize) ? rem : kBufSize;
+                int64_t n = ps3_iso_pread(iso_fd, written, buf, chunk);
+                if (n <= 0 || fwrite(buf, 1, (size_t)n, out) != (size_t)n) {
+                    ok = false;
+                    break;
+                }
+                written += (uint64_t)n;
+            }
+            ps3_iso_close(iso_fd);
+        }
+    } else if (dump_root && dump_root[0]) {
+        char spath[1024];
+        snprintf(spath, sizeof(spath), "%s/PS3_GAME/%s", dump_root, rel);
+        FILE* in = fopen(spath, "rb");
+        if (in) {
+            ok = true;
+            for (;;) {
+                size_t n = fread(buf, 1, kBufSize, in);
+                if (n > 0) {
+                    if (fwrite(buf, 1, n, out) != n) {
+                        ok = false;
+                        break;
+                    }
+                    written += n;
+                }
+                if (n < kBufSize) {
+                    if (ferror(in)) ok = false;
+                    break;
+                }
+            }
+            fclose(in);
+        }
+    }
+
+    if (fflush(out) != 0) ok = false;
+    fclose(out);
+    free(buf);
+
+    if (ok && written == (uint64_t)expected_size &&
+        MoveFileExA(tmp_path, dst_path, MOVEFILE_REPLACE_EXISTING)) {
+        return true;
+    }
+    DeleteFileA(tmp_path);
+    return false;
+}
+
+/* Pre-seed MLB 15 Game Data metadata + SPECIALWAD (~10 MB) so Run 1 skips the
+ * multi-minute unrendered 5/10 GB copy (leaving /dev_bdvd fallback for WADs),
+ * clean up any truncated WADs from previously aborted installs, and ensure ISO
+ * mode resolves PARAM.SFO instead of falling back to BLES00000. */
+static void prepare_mlb15_gamedata_and_sfo(void)
+{
+    const bool iso_active = (ps3_iso_is_active() != 0);
+    const char* dump_root = nullptr;
+    if (!iso_active) {
+        const char* candidates[] = { getenv("PS3_VFS_ROOT"), ppu_vfs_root };
+        for (const char* cand : candidates) {
+            if (!cand || !*cand) continue;
+            char probe[1024];
+            snprintf(probe, sizeof(probe), "%s/PS3_GAME/PARAM.SFO", cand);
+            if (file_exists_win32(probe)) {
+                dump_root = cand;
+                break;
+            }
+        }
+        if (!dump_root) return;
+    }
+
+    const char* hdd0_root = getenv("PS3_HDD0_ROOT");
+    if (!hdd0_root || !*hdd0_root) hdd0_root = "vfs\\dev_hdd0";
+
+    char gd_dir[1024], gd_usrdir[1024];
+    snprintf(gd_dir, sizeof(gd_dir), "%s/game/BCUS00236_R", hdd0_root);
+    snprintf(gd_usrdir, sizeof(gd_usrdir), "%s/USRDIR", gd_dir);
+    ensure_dir_recursive_win32(gd_usrdir);
+
+    static const char* const kOptionalWads[] = {
+        "USRDIR/MLBPS3_GD.WAD",
+        "USRDIR/MLBPS3_EXT.WAD",
+    };
+    for (const char* wad_rel : kOptionalWads) {
+        char wad_path[1024], hdr_path[1024], hdr_rel[128];
+        snprintf(hdr_rel, sizeof(hdr_rel), "%s.HDR", wad_rel);
+        snprintf(wad_path, sizeof(wad_path), "%s/%s", gd_dir, wad_rel);
+        snprintf(hdr_path, sizeof(hdr_path), "%s/%s", gd_dir, hdr_rel);
+
+        int64_t wad_disk = host_file_size_win32(wad_path);
+        int64_t hdr_disk = host_file_size_win32(hdr_path);
+        if (wad_disk < 0 && hdr_disk < 0) continue;
+
+        int64_t wad_src = src_file_size_ps3_game(dump_root, wad_rel);
+        int64_t hdr_src = src_file_size_ps3_game(dump_root, hdr_rel);
+        bool bad_wad = (wad_disk >= 0 && wad_src > 0 && wad_disk != wad_src);
+        bool bad_hdr = (hdr_disk >= 0 && hdr_src > 0 && hdr_disk != hdr_src);
+        bool orphan  = (wad_disk < 0 && hdr_disk >= 0) ||
+                       (wad_disk >= 0 && hdr_disk < 0 && hdr_src > 0);
+        if (bad_wad || bad_hdr || orphan) {
+            printf("[boot] cleaning incomplete Game Data install (%s: disk=%lld src=%lld)\n",
+                   wad_rel, (long long)wad_disk, (long long)wad_src);
+            if (wad_disk >= 0) DeleteFileA(wad_path);
+            if (hdr_disk >= 0) DeleteFileA(hdr_path);
+        }
+    }
+
+    static const struct {
+        const char* rel;
+        bool exact_size;
+    } kSeedFiles[] = {
+        { "PARAM.SFO",                 false },
+        { "ICON0.PNG",                 false },
+        { "ICON1.PAM",                 false },
+        { "PIC1.PNG",                  false },
+        { "SND0.AT3",                  false },
+        { "USRDIR/SPECIALWAD.SDAT",    true  },
+        { "USRDIR/SPECIALWADHDR.SDAT", true  },
+    };
+    for (const auto& item : kSeedFiles) {
+        int64_t src_sz = src_file_size_ps3_game(dump_root, item.rel);
+        if (src_sz <= 0) continue;
+
+        char dst_path[1024];
+        snprintf(dst_path, sizeof(dst_path), "%s/%s", gd_dir, item.rel);
+        int64_t disk_sz = host_file_size_win32(dst_path);
+        bool need_copy = item.exact_size ? (disk_sz != src_sz) : (disk_sz <= 0);
+        if (!need_copy) continue;
+
+        if (copy_ps3_game_file(dump_root, item.rel, dst_path, src_sz)) {
+            printf("[boot] staged Game Data '%s' (%lld bytes)\n",
+                   item.rel, (long long)src_sz);
+        } else {
+            fprintf(stderr, "[boot] WARNING: failed to stage Game Data '%s'\n", item.rel);
+        }
+    }
+
+    if (!file_exists_win32(g_dump_sfo_path)) {
+        char seeded_sfo[1024];
+        snprintf(seeded_sfo, sizeof(seeded_sfo), "%s/PARAM.SFO", gd_dir);
+        for (char* p = seeded_sfo; *p; p++) if (*p == '\\') *p = '/';
+        if (file_exists_win32(seeded_sfo))
+            snprintf(g_dump_sfo_path, sizeof(g_dump_sfo_path), "%s", seeded_sfo);
+    }
+}
 #endif
 
 int main(int argc, char** argv)
@@ -759,6 +975,7 @@ int main(int argc, char** argv)
     derive_vfs_root(eboot_arg);
     printf("[boot] VFS root: %s\n", ppu_vfs_root);
 #ifdef _WIN32
+    prepare_mlb15_gamedata_and_sfo();
     cellGame_init_from_paramsfo(g_dump_sfo_path);
 #else
     cellGame_init_from_paramsfo("vfs/PS3_GAME/PARAM.SFO");

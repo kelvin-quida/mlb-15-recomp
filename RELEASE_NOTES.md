@@ -1,4 +1,21 @@
-# MLB 15 Recomp 0.2.3
+# MLB 15 Recomp 0.2.4
+
+First-launch boot fix for *MLB 15: The Show* (`BCUS00236`) — fixing the issue where fresh release downloads appeared stuck loading on the first and second launch and only booted into the game on the third attempt.
+
+### Instant Boot on First Launch — No More Hidden 10 GB Install Hanging Startup
+
+- **Why Launch #1 and #2 Used to Hang:** On a fresh folder, *MLB 15* saw no existing Game Data and started copying ~10 GB (`MLBPS3_GD.WAD` and `MLBPS3_EXT.WAD`) in the background with no visible progress bar on screen, making the first launch look frozen. Closing the window left a half-written file behind, so the second launch hit a hidden `"Game Data corrupt"` dialog and stalled until the file was removed—letting only the third launch stream straight from the ISO/dump.
+- **Fast Pre-Launch Game Data Setup:** Before the game boots, the launcher now stages only the lightweight metadata and startup files (~14 MB: `PARAM.SFO`, icons/banner/sound, `SPECIALWAD.SDAT`, and `SPECIALWADHDR.SDAT`) into `vfs/dev_hdd0/game/BCUS00236_R`, skipping the multi-minute 10 GB copy while reading the large WAD archives directly from your ISO or dump folder.
+- **Saves ~10 GB of Disk Space:** Fresh installations no longer duplicate 10 GB of WAD files inside `vfs/dev_hdd0`.
+
+### Automatic Recovery From Partial Installs & Correct ISO Title Detection
+
+- **Automatic Cleanup of Interrupted Installs:** If a previous launch left an incomplete `MLBPS3_GD.WAD` or `MLBPS3_EXT.WAD` (or `.HDR`) inside `vfs/dev_hdd0/game/BCUS00236_R/USRDIR`, the launcher detects the size mismatch against your ISO/dump and cleans up the partial files automatically before startup—preventing the 2nd-launch corruption freeze.
+- **Proper ISO `PARAM.SFO` Loading:** When running from an `.iso` image, `cellGame` now reads the staged `PARAM.SFO` (`BCUS00236`) instead of falling back to the placeholder `BLES00000` title ID.
+
+---
+
+## MLB 15 Recomp 0.2.3
 
 Daytime lighting and shadow fix for *MLB 15: The Show* (`BCUS00236`) — fixing the broken, striped, and speckled character graphics on jerseys, skin, caps, and bats during daytime matches so players render cleanly under sunlight just like in night games.
 
