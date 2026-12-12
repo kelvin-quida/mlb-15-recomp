@@ -1,4 +1,24 @@
-# MLB 15 Recomp 0.2.4
+# MLB 15 Recomp 0.2.5
+
+In-match stability fix for *MLB 15: The Show* (`BCUS00236`) — resolving mid-game freezes during live 3D matches and stadium rendering caused by multi-SPU job contention and dropped graphics-queue sync commands.
+
+### No More Mid-Match 3D Freezes — Keeping Multi-Core SPU Geometry Jobs in Sync
+
+- **Why Matches Used to Freeze Mid-Game:** During live 3D gameplay, multiple SPU worker threads simultaneously read and update shared `Wws_Job` queue headers in memory. Previously, SPU atomic line reads (`GETLLAR`) could read a 128-byte queue header without holding the coherence lock while another SPU was committing an update (`PUTLLC`), producing a torn read that caused the SPU job manager to exit early without finishing the pending 3D geometry command buffer (`jump-park` timeout).
+- **Atomic 128-Byte SPU Queue Reads (`PS3RECOMP_SPU_LOCKED_LLAR=1`):** SPU `GETLLAR` operations now synchronize through the coherence lock by default, ensuring every SPU reads a complete, consistent queue header under heavy multi-core load.
+
+### Fair SPU Sharing — Preventing Starved Jobs From Stalling Matches
+
+- **Priority-Based SPU Preemption & Scheduling:** When all virtual SPUs are occupied polling a workload (such as stadium or character mesh jobs), SPUs now yield to higher-priority or waiting workloads with pending work instead of holding the core indefinitely, and the SPURS scheduler prioritizes real demand by priority tier.
+
+### Safer Graphics Queue Recovery — Preventing Softlocks After Timeouts
+
+- **Rescuing Frame-Sync User Commands on FIFO Resync:** If the RSX command walker ever hits a stall timeout and resyncs forward to `put`, it now replays skipped `usercmd` (`0xEB00`/`0xEB04`) and flip commands (`0xE920`/`0xE924`) alongside fences and label writes, and resets any stale secondary-buffer `CALL` return offset so the game does not softlock waiting on a lost callback.
+- **Built-In SPURS Freeze Diagnostics:** Added automatic `cellSpurs_diag_dump` and expanded `FIFODUMP` output whenever a FIFO resync occurs so any future stall immediately prints the live SPU workload and queue-header state.
+
+---
+
+## MLB 15 Recomp 0.2.4
 
 First-launch boot fix for *MLB 15: The Show* (`BCUS00236`) — fixing the issue where fresh release downloads appeared stuck loading on the first and second launch and only booted into the game on the third attempt.
 
