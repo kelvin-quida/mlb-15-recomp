@@ -171,6 +171,11 @@ elseif(PORT_ENABLE_SPU)
     endif()
 endif()
 
+set(EDGE_HLE_SOURCES
+    src/spu/edge_hle.cpp
+    src/spu/edge_hle_runtime.cpp
+)
+
 add_executable(${PROJECT_NAME}
     main.cpp
     stubs.cpp
@@ -180,7 +185,18 @@ add_executable(${PROJECT_NAME}
     ${HLE_NID_TABLE}
     ${RECOMP_SOURCES}
     ${SPU_SOURCES}
+    ${EDGE_HLE_SOURCES}
 )
+
+if(NOT MSVC OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64|x86_64|i[3-6]86")
+        set_source_files_properties(${EDGE_HLE_SOURCES} PROPERTIES COMPILE_OPTIONS "-O2;-mavx2;-mfma")
+    else()
+        set_source_files_properties(${EDGE_HLE_SOURCES} PROPERTIES COMPILE_OPTIONS "-O2")
+    endif()
+elseif(MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64|x86_64|i[3-6]86")
+    set_source_files_properties(${EDGE_HLE_SOURCES} PROPERTIES COMPILE_OPTIONS "/O2;/arch:AVX2")
+endif()
 
 # The lifted SPU sources use bare #include "spu_context.h". Scope that include
 # directory (and their flags) to those TUs alone: adding it to the whole target

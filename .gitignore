@@ -4,9 +4,11 @@ vfs/
 mlb15_config.ini
 input/
 recompiled/
-spu/
+/spu/
 spu_images/
 *.iso
 *.elf
 *.ELF
 *.BIN
+__pycache__/
+build_edge_repro/
