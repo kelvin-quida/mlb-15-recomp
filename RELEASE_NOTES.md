@@ -1,3 +1,32 @@
+# MLB 15 Recomp 0.4.0
+
+Big performance update for *MLB 15: The Show* (`BCUS00236`): player and stadium animation work that the PS3 handled on its helper processors is now done by fast, hand-written PC code, so the game uses less CPU and runs smoother.
+
+### Smoother Gameplay — Player & Stadium Animation Now Runs Natively on Your PC
+
+- **What was slow before:** The PS3 uses small helper processors (SPUs) to prepare 3D characters every frame: bending player skeletons (skinning), blending animations, and hiding objects that are off-screen. Our port had to imitate those processors instruction by instruction, which cost a lot of CPU time in busy scenes.
+- **What changed (Edge HLE):** The most common of these jobs (the game's "Edge" geometry jobs) are now recognized and executed directly with optimized PC code that uses modern AVX2/FMA CPU instructions. The result is the same picture with much less CPU work.
+- **Safe by design:** If a job is something the fast path does not support, the game automatically falls back to the original exact method, so nothing is skipped or broken.
+- **Can be turned off:** It is on by default. Set `EDGE_HLE=0` to go back to the old behaviour if you ever see a visual problem (please report it!).
+
+### Faster Math on the Helper Processors — More Accurate and Quicker
+
+- **Better "fast math" shortcuts:** The quick approximations used for reciprocal and square-root style calculations were corrected and sped up, and common instruction patterns are now translated into shorter, faster PC code.
+- **Cleaner build of the recompiled SPU code:** The SPU code generator (lifter) learned several new patterns, producing leaner code with fewer redundant steps.
+
+### Easier Troubleshooting — New Diagnostic Tools & Launchers
+
+- **New launchers:** `Play_MLB15_EdgeHLE.bat` (fast path on, with live statistics), `Play_MLB15_EdgeHLE_Off.bat` (fast path off, for comparison), `Play_MLB15_EdgeProbe.bat` and `Play_MLB15_Profile.bat` (record detailed data for developers).
+- **Built-in measurement:** Optional telemetry (`EDGE_HLE_STATS=1`, `PERF=1`) shows how many jobs ran on the fast path and how much time they save. Nothing is measured during normal play.
+- **Developer tools:** Added a small standalone tester (`tools/edge_repro`) and a dump inspector to verify the fast path produces the same results as the original.
+
+### For Developers
+
+- New sources `src/spu/edge_hle*.cpp/.h` (built with `-mavx2 -mfma` / `/arch:AVX2`).
+- `ps3recomp` submodule updated (Edge probe, lifter idioms, fast-FP estimate fixes).
+- `.gitignore` fixed so `src/spu/` is tracked (only the generated top-level `spu/` is ignored).
+
+---
 # MLB 15 Recomp 0.3.0
 
 Performance, GPU rendering pipeline, and frame-pacing update for *MLB 15: The Show* (`BCUS00236`) — moving vertex decoding onto the GPU, caching unchanged 3D geometry in VRAM, accelerating Cell SPU math with native x86-64 hardware instructions, and locking the main loop to an exact 60 Hz clock.
