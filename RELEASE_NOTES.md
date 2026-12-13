@@ -1,4 +1,36 @@
-# MLB 15 Recomp 0.2.9
+# MLB 15 Recomp 0.3.0
+
+Performance, GPU rendering pipeline, and frame-pacing update for *MLB 15: The Show* (`BCUS00236`) — moving vertex decoding onto the GPU, caching unchanged 3D geometry in VRAM, accelerating Cell SPU math with native x86-64 hardware instructions, and locking the main loop to an exact 60 Hz clock.
+
+### Faster 3D Rendering — Moving Vertex Decoding From the CPU to the GPU
+
+- **Why the CPU Used to Bottleneck Dense Stadium & Player Scenes:** On PS3, 3D meshes store vertex attributes in big-endian formats that previously had to be unpacked and converted on the CPU every frame before Direct3D 12 could draw them. In busy stadium and player scenes, that per-vertex CPU work consumed a large share of frame time.
+- **GPU-Side Vertex Fetching (`rsx_vp_decompile_gpufetch`):** The vertex shader decompiler and Direct3D 12 backend now stream raw big-endian vertex buffers to the GPU (`gf_raw` at `t20` with per-draw descriptors in `b2`) and decode only the vertex attributes each shader actually reads (`input_mask`) directly inside the vertex shader.
+- **SIMD Fallback & Cleaner Upload Buffers:** Draws that fall back to CPU decoding now use SSE4.1 SIMD fast paths for 4-component normalized `s16` and `float32` attributes, skip unused attributes, and stage indices in a scratch buffer (`s_ib_scratch`) so writes never interleave across separate Write-Combined GPU upload heaps.
+
+### Instant Reuse of Unchanged 3D Meshes — Cross-Frame Static Geometry Cache in VRAM
+
+- **Keeping Static Stadium & Prop Meshes in GPU Memory:** Indexed 3D draws whose vertex attributes and memory fingerprints stay identical across consecutive frames are now promoted once into dedicated `DEFAULT`-heap VRAM (`static_vb_gpu` / `static_ib_gpu`, up to 32,768 cached entries) and reused on later frames with zero CPU vertex or index unpacking.
+
+### Fewer Graphics API Calls & Lower Driver Overhead — Draw Coalescing & Descriptor Caching
+
+- **Merging Split Draw Batches (`rsx_commands`):** Consecutive `DRAW_ARRAYS` and `DRAW_INDEX_ARRAY` batches inside a `SET_BEGIN_END` block are now merged into single draw calls (up to 1,048,576 vertices per batch; disable with `RSX_NO_COALESCE`), cutting redundant RSX-to-D3D12 submission overhead.
+- **Caching Texture Descriptor Windows & Constant Checks:** Added a 512-entry SRV descriptor window cache (`s_srv_win_cache`) to skip redundant texture table updates, restricted cubemap checks to active sampled texture units, and updated projection-matrix fallback checks to inspect cached system RAM rather than GPU upload memory.
+
+### Much Faster Multi-Core SPU Emulation — Native Hardware Floating-Point & SIMD Math
+
+- **Why SPU Math Used to Cost Extra CPU Cycles:** PS3's Cell SPUs use round-toward-zero and flush-to-zero single-precision floating-point math, which previously had to be emulated on x86-64 by widening 4-lane vectors to 64-bit doubles and manually truncating bits on every add, multiply, and fused multiply-add.
+- **Native x86-64 Hardware Rounding Mode (`MXCSR`):** In `SPU_FAST_FP` builds, SPU execution now switches the CPU's `MXCSR` register to Round-Toward-Zero + Flush-To-Zero + Denormals-Are-Zero on entry and restores it on exit (and around double-precision ops), letting SPU arithmetic and float/int conversions (`cflts`, `cfltu`, `csflt`, `cuflt`) run directly on native SSE/AVX/FMA instructions.
+- **Tighter SPU Vector & Local Store Hot Paths:** Streamlined `spu_shufb` byte shuffling to avoid redundant swaps, switched `spu__xe_lut` to `_mm_i32gather_epi32`, enabled `-mf16c` detection for `rsx_d3d12_backend.c` when supported, and stripped runtime Local Store diagnostic branches from `SPU_FAST_FP` release builds.
+
+### Smoother, Tear-Free Frame Pacing — Exact 60 Hz Timing & Built-In Perf Counters
+
+- **Precision 60 Hz Frame Clock (`QueryPerformanceCounter`):** Replaced the coarse `16 ms` (`GetTickCount64`) tick step—which drifted slightly fast—with an exact `QueryPerformanceCounter` 60 Hz schedule and `1 ms` idle waits (`cellGcm_fifo_kick_wait(1)`), alongside drift-corrected flip pacing in `gcm_flip_adaptive_poll`.
+- **Optional Performance Telemetry (`PERF=1`):** Added opt-in (`PERF=1`) counters across `cellSpurs`, `spu_coherency`, `cellGcmSys`, and the D3D12 backend to track SPU busy time, lockline contention, GPU-fetch/static-cache hits, and frame drain timings without overhead during normal gameplay.
+
+---
+
+## MLB 15 Recomp 0.2.9
 
 Mid-game freeze and graphics-queue synchronization fix for *MLB 15: The Show* (`BCUS00236`) — preventing matches from permanently locking up while queuing or waiting on frame flips (`DisplayFlip`), frame fences, and RSX command-buffer jumps (`jump-park`).
 

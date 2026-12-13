@@ -229,18 +229,24 @@ static DWORD WINAPI frame_clock(LPVOID)
     fflush(stderr);
 
     unsigned  last_flip = 0;
-    ULONGLONG next_tick = GetTickCount64();
+    LARGE_INTEGER qpc_freq = {}, qpc_start = {};
+    QueryPerformanceFrequency(&qpc_freq);
+    QueryPerformanceCounter(&qpc_start);
+    const LONGLONG freq = qpc_freq.QuadPart > 0 ? qpc_freq.QuadPart : 10000000LL;
+    LONGLONG tick_idx = 0;
 
     for (;;) {
         /* Wait on the FIFO kick event, not a flat Sleep(4): the runtime
          * signals it when the guest needs the walker now (a dry fence queue,
          * a ring recycle, and, opted in, an SPU write of put). Nothing kicks:
-         * the same 4 ms. GCM_FIFO_KICK=0 restores the plain sleep. */
-        cellGcm_fifo_kick_wait(4);
-        ULONGLONG now = GetTickCount64();
+         * 1 ms idle wait via timeBeginPeriod(1). GCM_FIFO_KICK=0 restores plain sleep. */
+        cellGcm_fifo_kick_wait(1);
+        LARGE_INTEGER qpc_now;
+        QueryPerformanceCounter(&qpc_now);
+        LONGLONG next_tick = qpc_start.QuadPart + (tick_idx * freq) / 60;
 
         int fired = 0;
-        while ((long long)(now - next_tick) >= 0 && fired < 240) {
+        while (qpc_now.QuadPart >= next_tick && fired < 240) {
             cellGcmTickVBlank();
             cellGcmTickFlip();
             /* Present a pending flip BEFORE draining any further. The flip
@@ -256,10 +262,11 @@ static DWORD WINAPI frame_clock(LPVOID)
              * labels the game's per-frame logic blocks on, so it has to keep
              * advancing at 60 Hz even while present() throttles. */
             if (rsx_ok) cellGcm_rsx_process_fifo();
-            next_tick += 16;             /* ~60 Hz */
+            tick_idx++;
+            next_tick = qpc_start.QuadPart + (tick_idx * freq) / 60;
             fired++;
         }
-        if (fired >= 240) next_tick = now;   /* fell too far behind -- resync */
+        if (fired >= 240) { qpc_start = qpc_now; tick_idx = 0; }   /* fell too far behind -- resync */
         if (auto poll = port_extension()->frame_poll) poll();
 
         /* Drain at the outer cadence too, not only on the 16 ms tick: titles
