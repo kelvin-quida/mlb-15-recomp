@@ -271,8 +271,15 @@ int ps3_iso_init(const char* iso_path, const char* dkey_hex) {
 
     if (!iso_path || !*iso_path) {
         iso_path = getenv("PS3_ISO_PATH");
-        if (!iso_path || !*iso_path)
+        if (!iso_path || !*iso_path) {
+            const char* vfs_env = getenv("PS3_VFS_ROOT");
+            if (getenv("RECOMPLAUNCHER") || (vfs_env && *vfs_env && strcmp(vfs_env, "vfs") != 0)) {
+                s_active = 0;
+                s_init_state = 2;
+                return -1;
+            }
             iso_path = "E:\\mlb\\MLB 15 - The Show (USA).iso";
+        }
     }
     if (!dkey_hex || !*dkey_hex) {
         dkey_hex = getenv("PS3_ISO_DKEY");
@@ -322,6 +329,18 @@ int ps3_iso_init(const char* iso_path, const char* dkey_hex) {
 
     if (has_pvd || has_jvd) {
         uint32_t nreg = rd_be32(s0);
+        if (nreg == 0) {
+            /* Plain/decrypted PS3 ISO: sector 0 has no Redump/3k3y unencrypted-region
+             * table, so skip AES sector decryption and read sectors as-is. */
+            if (s_aes_key) {
+                BCryptDestroyKey(s_aes_key);
+                s_aes_key = NULL;
+            }
+            if (s_aes_alg) {
+                BCryptCloseAlgorithmProvider(s_aes_alg, 0);
+                s_aes_alg = NULL;
+            }
+        }
         if (nreg > MAX_UNENC_REG) nreg = MAX_UNENC_REG;
         s_unenc_count = nreg;
         for (uint32_t i = 0; i < nreg; i++) {
