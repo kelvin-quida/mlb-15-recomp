@@ -1,3 +1,38 @@
+# MLB 15 Recomp 0.5.0
+
+Quality-of-life and visuals update for *MLB 15: The Show* (`BCUS00236`): introduces a dedicated Windows **Launcher** (`MLB15Launcher.exe`) so you can set up and start the game with a click, alongside **native HD/4K internal resolution scaling**, **borderless fullscreen**, and **crisp Windows DPI support**.
+
+### New Desktop Launcher — Set Up Files, Graphics & Play Without Editing Scripts
+
+- **What was inconvenient before:** Starting the game previously meant editing `.bat` files or environment variables by hand, with no easy way to check whether your ISO, extracted folder, or decrypted `EBOOT.ELF` was set up correctly before launching.
+- **One-stop setup & validation (`MLB15Launcher.exe`):** The new standalone Windows launcher checks your game `.iso` (with an optional `.dkey` file or the built-in disc key) or extracted `PS3_GAME` folder, automatically looks for your decrypted `EBOOT.ELF`, displays a clear **Ready / Not ready** status checklist, and starts the game with a single click (drag-and-drop is also supported).
+- **Built-in `EBOOT.BIN` extractor for ISO users:** When using an `.iso`, **Settings → Extract EBOOT.BIN from ISO** pulls `PS3_GAME\USRDIR\EBOOT.BIN` directly out of the disc image into `%APPDATA%\MLB15Launcher\prepared` so you can decrypt it using your own tool (such as RPCS3's *Utilities > Decrypt PS3 Binaries*)—the resulting `EBOOT.elf` is detected automatically when you return to the launcher.
+- **Easy troubleshooting:** Preferences are saved in `%APPDATA%\MLB15Launcher\launcher.ini`, and the game's console output is captured to `last_run.log` with a **View log** button whenever an error occurs.
+
+### Play in Sharper HD & 4K — Native Internal Resolution Scaling
+
+- **What was fixed at 720p before:** The PS3 original renders at 1280×720, which looked soft when stretched onto modern 1080p, 1440p, or 4K displays.
+- **True higher-resolution 3D graphics:** The Direct3D 12 renderer now scales internal render targets, depth buffers, offscreen surfaces, reflections/cubemaps, and mipmap chains to **720p** (`1280×720`), **900p** (`1600×900`), **1080p** (`1920×1080`), **1440p** (`2560×1440`), or **4K** (`3840×2160`). Choose your resolution in the Launcher's **Settings** tab (or via `PS3RECOMP_RENDER_WIDTH` / `PS3RECOMP_RES_SCALE`).
+- **Shadows, effects & UI stay properly aligned:** Screen-space shader coordinates (`WPOS`), viewports, scissor clipping rects, and shadow map samplers automatically adapt to the active scale factor so stadium lighting, shadows, and HUD elements line up cleanly at every resolution.
+
+### Crisp Display & Borderless Fullscreen — Exact Monitor Pixels Without Windows Blur
+
+- **Borderless Fullscreen & Centered Window Modes:** Toggle **Fullscreen** in the Launcher (or set `PS3_FULLSCREEN=1`) for borderless fullscreen on your current monitor, or run in a centered window sized to your chosen preset (`PS3_WINDOW_WIDTH` / `PS3_WINDOW_HEIGHT`).
+- **No Windows scaling blur (DPI Awareness):** Enabled Per-Monitor V2 DPI awareness on Windows so 1080p, 1440p, and 4K resolutions map 1:1 to physical display pixels even when Windows display scaling (125%, 150%, etc.) is enabled.
+- **Quick graphics toggles:** Enable or disable **VSync** (`D3D12_VSYNC=0` when off) and adjust **Anisotropic filtering** (`Off`, `2x`, `4x`, `8x`, `16x` via `PS3RECOMP_ANISO`) right in the Launcher.
+
+### Optional Command-Line Helpers for Disc & Binary Preparation
+
+- Added standalone Python tools for advanced users preparing their own backups: `tools/ps3_iso_extract.py` (list or extract files from an encrypted PS3 ISO using a disc key) and `tools/self2elf.py` (convert a retail `EBOOT.BIN` SELF to an ELF using a `ps3keys` directory).
+
+### For Developers
+
+- Added `launcher/` (`MLB15Launcher.exe`), an isolated Win32 + GDI+ front-end that reuses `iso_vfs.c` read-only for `EBOOT.BIN` extraction without linking against the runtime.
+- Updated `main.cpp` with Per-Monitor V2 DPI awareness and `apply_window_resolution_win32()` (`PS3_FULLSCREEN`, `PS3_WINDOW_WIDTH`, `PS3_WINDOW_HEIGHT`).
+- Updated `ps3recomp` submodule (`libs/video/rsx_d3d12_backend.c`) with internal resolution scaling (`PS3RECOMP_RES_SCALE` / `PS3RECOMP_RENDER_WIDTH`), scaled `OffRT`/`OffDS`/`OffMip`/`subvp` dimensions, guest `WPOS` (`fp_alpha.w`) compensation, and unnormalized shadow sampler fixes.
+- Updated `.gitignore` to ignore `build_launcher/`.
+
+---
 # MLB 15 Recomp 0.4.0
 
 Big performance update for *MLB 15: The Show* (`BCUS00236`): player and stadium animation work that the PS3 handled on its helper processors is now done by fast, hand-written PC code, so the game uses less CPU and runs smoother.

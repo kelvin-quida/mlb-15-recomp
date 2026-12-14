@@ -1,0 +1,19 @@
+cmake_minimum_required(VERSION 3.20)
+project(MLB15Launcher VERSION 1.0.0 LANGUAGES C CXX RC)
+
+# Standalone, Windows-only GUI launcher. It does not link against the runtime
+# or the ps3recomp toolkit:
+#   cmake -S launcher -B build_launcher -G Ninja
+#   cmake --build build_launcher
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+# iso_vfs.c is the runtime's own ISO reader, reused as-is (read-only) to pull EBOOT.BIN out of the ISO.
+add_executable(MLB15Launcher WIN32 main.cpp launcher.rc ../iso_vfs.c)
+target_compile_definitions(MLB15Launcher PRIVATE UNICODE _UNICODE WINVER=0x0A00 _WIN32_WINNT=0x0A00)
+target_link_libraries(MLB15Launcher PRIVATE gdiplus ole32 shell32 shlwapi dwmapi bcrypt user32 gdi32 advapi32)
+if(MSVC)
+    target_compile_options(MLB15Launcher PRIVATE /W3 /utf-8)
+endif()
+
+
