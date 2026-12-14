@@ -626,11 +626,35 @@ static void read_dkey_sidecar(const char* iso_path, char* out_dkey, size_t out_c
 
 static char g_dump_sfo_path[MAX_PATH] = "vfs/PS3_GAME/PARAM.SFO";
 
-static void resolve_game_files_win32(const char*& eboot_arg, bool has_cli_eboot)
+static bool parse_resolution_arg_win32(const char* val, char* out_w, size_t wcap, char* out_h, size_t hcap)
+{
+    if (!val || !*val) return false;
+    if (_stricmp(val, "720p") == 0)  { snprintf(out_w, wcap, "1280"); snprintf(out_h, hcap, "720");  return true; }
+    if (_stricmp(val, "900p") == 0)  { snprintf(out_w, wcap, "1600"); snprintf(out_h, hcap, "900");  return true; }
+    if (_stricmp(val, "1080p") == 0) { snprintf(out_w, wcap, "1920"); snprintf(out_h, hcap, "1080"); return true; }
+    if (_stricmp(val, "1440p") == 0) { snprintf(out_w, wcap, "2560"); snprintf(out_h, hcap, "1440"); return true; }
+    if (_stricmp(val, "4k") == 0 || _stricmp(val, "2160p") == 0) {
+        snprintf(out_w, wcap, "3840"); snprintf(out_h, hcap, "2160"); return true;
+    }
+    const char* x = strchr(val, 'x');
+    if (!x) x = strchr(val, 'X');
+    if (x && x > val && *(x + 1)) {
+        int w = atoi(val);
+        int h = atoi(x + 1);
+        if (w >= 320 && w <= 7680 && h >= 240 && h <= 4320) {
+            snprintf(out_w, wcap, "%d", w);
+            snprintf(out_h, hcap, "%d", h);
+            return true;
+        }
+    }
+    return false;
+}
+
+static void resolve_game_files_win32(const char*& eboot_arg, bool has_cli_eboot, bool headless_launcher)
 {
     static char s_eboot_buf[MAX_PATH];
     char cfg_path[MAX_PATH] = "mlb15_config.ini";
-    {
+    if (!headless_launcher) {
         char exe_dir[MAX_PATH] = {};
         if (GetModuleFileNameA(NULL, exe_dir, sizeof(exe_dir))) {
             char* slash = strrchr(exe_dir, '\\');
@@ -645,33 +669,40 @@ static void resolve_game_files_win32(const char*& eboot_arg, bool has_cli_eboot)
     char dkey_buf[64]        = {};
     char dump_dir[MAX_PATH]  = {};
     char cfg_eboot[MAX_PATH] = {};
-    if (FILE* f = fopen(cfg_path, "r")) {
-        char line[512];
-        while (fgets(line, sizeof(line), f)) {
-            size_t len = strlen(line);
-            while (len && (line[len - 1] == '\n' || line[len - 1] == '\r')) line[--len] = '\0';
-            if (strncmp(line, "iso_path=", 9) == 0)
-                snprintf(iso_buf, sizeof(iso_buf), "%s", line + 9);
-            else if (strncmp(line, "dkey=", 5) == 0)
-                snprintf(dkey_buf, sizeof(dkey_buf), "%s", line + 5);
-            else if (strncmp(line, "dump_dir=", 9) == 0)
-                snprintf(dump_dir, sizeof(dump_dir), "%s", line + 9);
-            else if (strncmp(line, "eboot_path=", 11) == 0)
-                snprintf(cfg_eboot, sizeof(cfg_eboot), "%s", line + 11);
+    if (!headless_launcher) {
+        if (FILE* f = fopen(cfg_path, "r")) {
+            char line[512];
+            while (fgets(line, sizeof(line), f)) {
+                size_t len = strlen(line);
+                while (len && (line[len - 1] == '\n' || line[len - 1] == '\r')) line[--len] = '\0';
+                if (strncmp(line, "iso_path=", 9) == 0)
+                    snprintf(iso_buf, sizeof(iso_buf), "%s", line + 9);
+                else if (strncmp(line, "dkey=", 5) == 0)
+                    snprintf(dkey_buf, sizeof(dkey_buf), "%s", line + 5);
+                else if (strncmp(line, "dump_dir=", 9) == 0)
+                    snprintf(dump_dir, sizeof(dump_dir), "%s", line + 9);
+                else if (strncmp(line, "eboot_path=", 11) == 0)
+                    snprintf(cfg_eboot, sizeof(cfg_eboot), "%s", line + 11);
+            }
+            fclose(f);
         }
-        fclose(f);
     }
 
     bool dirty = false;
     const char* env_vfs = getenv("PS3_VFS_ROOT");
     const char* env_iso = getenv("PS3_ISO_PATH");
-    const bool has_iso_env = env_iso && file_exists_win32(env_iso);
-    const bool has_vfs_env = env_vfs && strcmp(env_vfs, "vfs") != 0 && dir_exists_win32(env_vfs);
+    const bool has_iso_env = env_iso && *env_iso && file_exists_win32(env_iso);
+    const bool has_vfs_env = env_vfs && *env_vfs && strcmp(env_vfs, "vfs") != 0 && dir_exists_win32(env_vfs);
 
     if (has_vfs_env) {
         snprintf(dump_dir, sizeof(dump_dir), "%s", env_vfs);
         normalize_dump_root(dump_dir, sizeof(dump_dir));
-    } else if (!has_iso_env) {
+    } else if (has_iso_env) {
+        snprintf(iso_buf, sizeof(iso_buf), "%s", env_iso);
+    } else if (headless_launcher) {
+        fprintf(stderr, "ERROR: No valid game ISO or extracted PS3_GAME folder was provided.\n");
+        exit(3);
+    } else {
         if (file_exists_win32(iso_buf)) {
             _putenv_s("PS3_ISO_PATH", iso_buf);
             if (!getenv("PS3_ISO_DKEY")) {
@@ -735,6 +766,7 @@ static void resolve_game_files_win32(const char*& eboot_arg, bool has_cli_eboot)
         if (file_exists_win32(iso_buf)) {
             snprintf(probe_iso, sizeof(probe_iso), "%s", iso_buf);
             char* slash = strrchr(probe_iso, '\\');
+            if (!slash) slash = strrchr(probe_iso, '/');
             if (slash) snprintf(slash + 1, sizeof(probe_iso) - (size_t)(slash + 1 - probe_iso), "EBOOT.ELF");
         }
         if (file_exists_win32(probe_usrdir)) {
@@ -748,9 +780,12 @@ static void resolve_game_files_win32(const char*& eboot_arg, bool has_cli_eboot)
         } else if (file_exists_win32(probe_iso)) {
             snprintf(s_eboot_buf, sizeof(s_eboot_buf), "%s", probe_iso);
             eboot_arg = s_eboot_buf;
-        } else if (file_exists_win32(cfg_eboot)) {
+        } else if (!headless_launcher && file_exists_win32(cfg_eboot)) {
             snprintf(s_eboot_buf, sizeof(s_eboot_buf), "%s", cfg_eboot);
             eboot_arg = s_eboot_buf;
+        } else if (headless_launcher) {
+            fprintf(stderr, "ERROR: Decrypted EBOOT.ELF not found. Decrypt EBOOT.BIN and select it in Setup, or place it in PS3_GAME/USRDIR/EBOOT.ELF.\n");
+            exit(2);
         } else {
             printf("[launcher] Select decrypted EBOOT.ELF (BCUS00236)...\n");
             if (pick_file_dialog("Select decrypted EBOOT.ELF (BCUS00236)",
@@ -763,7 +798,7 @@ static void resolve_game_files_win32(const char*& eboot_arg, bool has_cli_eboot)
         }
     }
 
-    if (dirty) {
+    if (dirty && !headless_launcher) {
         if (FILE* f = fopen(cfg_path, "w")) {
             if (iso_buf[0])   fprintf(f, "iso_path=%s\n", iso_buf);
             if (dkey_buf[0])  fprintf(f, "dkey=%s\n", dkey_buf);
@@ -991,9 +1026,131 @@ static void prepare_mlb15_gamedata_and_sfo(void)
 }
 #endif
 
+#ifdef _WIN32
+static const char* parse_cli_flag_val(int argc, char** argv, int& idx, const char* name)
+{
+    size_t nlen = strlen(name);
+    const char* a = argv[idx];
+    if (strncmp(a, name, nlen) != 0) return nullptr;
+    if (a[nlen] == '=') return a + nlen + 1;
+    if (a[nlen] == '\0' && idx + 1 < argc) return argv[++idx];
+    return nullptr;
+}
+#endif
+
 int main(int argc, char** argv)
 {
-    const char* eboot_arg = (argc >= 2) ? argv[1] : "input\\EBOOT.ELF";
+    const char* eboot_arg = "input\\EBOOT.ELF";
+    bool has_cli_eboot = false;
+    bool cli_game_set = false;
+    bool headless_launcher = false;
+
+#ifdef _WIN32
+#pragma comment(lib, "winmm.lib")
+    const char* cli_game_path = nullptr;
+    const char* cli_data_path = nullptr;
+    bool explicit_fs = false;
+
+    for (int i = 1; i < argc; i++) {
+        const char* v = nullptr;
+        if ((v = parse_cli_flag_val(argc, argv, i, "--game")) != nullptr) {
+            cli_game_path = v;
+            cli_game_set = true;
+        } else if ((v = parse_cli_flag_val(argc, argv, i, "--eboot")) != nullptr) {
+            eboot_arg = v;
+            has_cli_eboot = true;
+        } else if ((v = parse_cli_flag_val(argc, argv, i, "--data")) != nullptr) {
+            cli_data_path = v;
+        } else if (strcmp(argv[i], "--fullscreen") == 0) {
+            _putenv_s("PS3_FULLSCREEN", "1");
+            explicit_fs = true;
+        } else if (strcmp(argv[i], "--windowed") == 0) {
+            _putenv_s("PS3_FULLSCREEN", "0");
+            explicit_fs = true;
+        } else if ((v = parse_cli_flag_val(argc, argv, i, "--resolution")) != nullptr) {
+            char rw[16], rh[16];
+            if (parse_resolution_arg_win32(v, rw, sizeof(rw), rh, sizeof(rh))) {
+                _putenv_s("PS3RECOMP_RENDER_WIDTH", rw);
+                _putenv_s("PS3_WINDOW_WIDTH", rw);
+                _putenv_s("PS3_WINDOW_HEIGHT", rh);
+            }
+        } else if ((v = parse_cli_flag_val(argc, argv, i, "--vsync")) != nullptr) {
+            if (_stricmp(v, "off") == 0 || strcmp(v, "0") == 0)
+                _putenv_s("D3D12_VSYNC", "0");
+            else if (_stricmp(v, "on") == 0 || strcmp(v, "1") == 0)
+                _putenv_s("D3D12_VSYNC", "1");
+        } else if ((v = parse_cli_flag_val(argc, argv, i, "--aniso")) != nullptr) {
+            int an = atoi(v);
+            if (an >= 0 && an <= 16) {
+                char ab[8];
+                snprintf(ab, sizeof(ab), "%d", an);
+                _putenv_s("PS3RECOMP_ANISO", ab);
+            }
+        } else if ((v = parse_cli_flag_val(argc, argv, i, "--edge-hle")) != nullptr) {
+            if (_stricmp(v, "off") == 0 || strcmp(v, "0") == 0)
+                _putenv_s("EDGE_HLE", "0");
+            else if (_stricmp(v, "on") == 0 || strcmp(v, "1") == 0)
+                _putenv_s("EDGE_HLE", "1");
+        } else if (argv[i][0] != '-' && !has_cli_eboot) {
+            eboot_arg = argv[i];
+            has_cli_eboot = true;
+        }
+    }
+
+    {
+        const char* rl = getenv("RECOMPLAUNCHER");
+        headless_launcher = (rl && *rl && strcmp(rl, "0") != 0) || cli_game_set;
+    }
+
+    if (!explicit_fs && !getenv("PS3_FULLSCREEN")) {
+        const char* rl_mode = getenv("RECOMPLAUNCHER_MODE");
+        if (rl_mode && _stricmp(rl_mode, "bigpicture") == 0)
+            _putenv_s("PS3_FULLSCREEN", "1");
+    }
+
+    {
+        const char* data_dir = (cli_data_path && *cli_data_path) ? cli_data_path : getenv("RECOMPLAUNCHER_DATA");
+        if (data_dir && *data_dir) {
+            char gd[1024], tr[1024], h0[1024], h1[1024];
+            snprintf(gd, sizeof(gd), "%s\\gamedata", data_dir);
+            snprintf(tr, sizeof(tr), "%s\\gamedata\\trophies", data_dir);
+            snprintf(h0, sizeof(h0), "%s\\dev_hdd0", data_dir);
+            snprintf(h1, sizeof(h1), "%s\\dev_hdd1", data_dir);
+            ensure_dir_recursive_win32(gd);
+            ensure_dir_recursive_win32(tr);
+            ensure_dir_recursive_win32(h0);
+            ensure_dir_recursive_win32(h1);
+            if (!getenv("PS3_GAMEDATA_ROOT")) _putenv_s("PS3_GAMEDATA_ROOT", gd);
+            if (!getenv("PS3_HDD0_ROOT"))     _putenv_s("PS3_HDD0_ROOT", h0);
+            if (!getenv("PS3_HDD1_ROOT"))     _putenv_s("PS3_HDD1_ROOT", h1);
+        }
+    }
+
+    if (cli_game_set) {
+        if (cli_game_path && dir_exists_win32(cli_game_path)) {
+            char root_buf[MAX_PATH] = {};
+            snprintf(root_buf, sizeof(root_buf), "%s", cli_game_path);
+            normalize_dump_root(root_buf, sizeof(root_buf));
+            _putenv_s("PS3_VFS_ROOT", root_buf);
+            _putenv_s("PS3_ISO_PATH", "");
+        } else if (cli_game_path && file_exists_win32(cli_game_path)) {
+            _putenv_s("PS3_ISO_PATH", cli_game_path);
+            if (!getenv("PS3_ISO_DKEY")) {
+                char dkey[64] = {};
+                read_dkey_sidecar(cli_game_path, dkey, sizeof(dkey));
+                if (strlen(dkey) == 32) _putenv_s("PS3_ISO_DKEY", dkey);
+            }
+        } else {
+            fprintf(stderr, "ERROR: Game path does not exist: %s\n", cli_game_path ? cli_game_path : "(null)");
+            return 3;
+        }
+    }
+#else
+    if (argc >= 2) {
+        eboot_arg = argv[1];
+        has_cli_eboot = true;
+    }
+#endif
 
 #ifdef _WIN32
 #pragma comment(lib, "winmm.lib")
@@ -1029,7 +1186,7 @@ int main(int argc, char** argv)
 
     printf("=== MLB 15: The Show (ps3recomp) ===\n");
 #ifdef _WIN32
-    resolve_game_files_win32(eboot_arg, argc >= 2);
+    resolve_game_files_win32(eboot_arg, has_cli_eboot, headless_launcher);
 #endif
     g_rsx_ready_evt = CreateEventA(NULL, TRUE, FALSE, NULL);
     CreateThread(NULL, 4u * 1024 * 1024, frame_clock, NULL, 0, NULL);
@@ -1037,8 +1194,13 @@ int main(int argc, char** argv)
         fprintf(stderr, "[rsx] WARNING: rsx_backend_init timed out after 5s!\n");
         fflush(stderr);
     }
-    if (getenv("PS3_ISO_PATH"))
-        ps3_iso_init(NULL, NULL);
+    {
+        const char* iso_env = getenv("PS3_ISO_PATH");
+        if (iso_env && *iso_env && ps3_iso_init(NULL, NULL) != 0 && headless_launcher) {
+            fprintf(stderr, "ERROR: Failed to open PS3 ISO: %s\n", iso_env);
+            return 3;
+        }
+    }
 
     /* Build extensions (port_extension.h): null unless one is registered. */
     if (auto prepare = port_extension()->prepare) prepare(eboot_arg);
@@ -1051,7 +1213,7 @@ int main(int argc, char** argv)
     uint32_t entry = ppu_load_elf(eboot_arg);
     if (!entry) {
         fprintf(stderr, "ERROR: could not load %s\n", eboot_arg);
-        return 1;
+        return headless_launcher ? 2 : 1;
     }
 
     derive_vfs_root(eboot_arg);
