@@ -1,4 +1,4 @@
-﻿# MLB 15 Recomp
+# MLB 15 Recomp
 
 <p align="center">
   <strong>An experimental native Windows x64 static recompilation project for MLB 15: The Show (PlayStation 3).</strong>
@@ -30,17 +30,19 @@ Instead of traditional dynamic emulation, the project uses the **[ps3recomp](htt
 
 ---
 
-## Project Goals
+## Stats
 
-- [x] Load the decrypted `EBOOT.ELF` and extract functions, imports and segments
-- [x] Lift PPU code to C++ and SPU workloads to C
-- [x] Build and link the recompiled game against the ps3recomp runtime
-- [x] Read game files straight from the ISO through a virtual filesystem (`iso_vfs`)
-- [x] Keyboard and XInput controller mapping
-- [ ] Close the remaining missing HLE NIDs (`analysis/missing_nids.txt`)
-- [ ] Stable RSX â†’ Direct3D 12 rendering
-- [ ] Validate full gameplay, audio and SPU workloads
-- [ ] Online / DLC behavior (stubbed)
+> **Current Stage (`0.5.0`): Stage 6 / 6 — Feature-Complete & Native Polish (In Progress)**  
+> Stages 1–5 are complete for offline play; active work focuses on native PC polish and remaining shader/rendering edge cases (online/PSN services remain stubbed).
+
+| Stage | Status | Project State |
+| --- | --- | --- |
+| **1. Lifting & Native Compilation** | **Done** | `15,528` PPU functions (`258` C/C++ files in `recompiled/`) and `14` SPU modules (`spu/`) lifted, compiled, and linked against `ps3recomp` without missing critical symbols. |
+| **2. Boot & OS Layer (Kernel HLE)** | **Done** | `4 GB` guest arena (`guest_arena.h`), big-endian handling, ISO/folder VFS (`iso_vfs.c`), `cellSpurs` threading/sync, and `314/426` (`73.7%`) runtime HLE imports + `stubs.cpp`. |
+| **3. Intro & Menus** | **Done** | RSX → Direct3D 12 swapchain & 2D/UI pipeline (with scissor clipping), XInput + keyboard input, savedata/trophy init (`gamedata/`), and stable menu navigation. |
+| **4. In-Game** | **Done** | Full 3D stadium/player rendering, SPU audio & Edge geometry workloads, WASAPI audio, and mid-game/transition stability fixes (`0.2.5`–`0.2.9`). |
+| **5. Playable** | **Done** | Offline modes run with 60 Hz QPC frame pacing, reliable rendering, stable audio, mapped controls, and persistent Save/Load. |
+| **6. Feature-Complete & Native Polish** | **In Progress** | Includes native AVX2 Edge HLE, GPU vertex fetch, static VRAM cache, `720p`–`4K` internal scaling, borderless fullscreen, DPI awareness, and `MLB15Launcher.exe`; ongoing shader/edge-case polish. |
 
 ---
 
@@ -96,35 +98,6 @@ Instead of traditional dynamic emulation, the project uses the **[ps3recomp](htt
    $env:PS3_ISO_DKEY = "<your disc key>"
    .\Play_MLB15.bat
    ```
-
----
-
-## Controls
-
-| PS3 | Keyboard | Xbox |
-| --- | --- | --- |
-| D-Pad / Left stick | Arrow keys | D-Pad / Left stick |
-| Cross | Z | A |
-| Circle | X | B |
-| Square | A | X |
-| Triangle | S | Y |
-| L1 / R1 | Q / W | LB / RB |
-| L2 / R2 | 1 / 2 | LT / RT |
-| Start / Select | Enter / Tab | Start / Back |
-
----
-
-## Compatibility Status
-
-| Feature | Status | Notes |
-| --- | --- | --- |
-| PPU recompilation & link | **Working** | Generated into `recompiled/` |
-| SPU recompilation | **In progress** | Workloads generated into `spu/` |
-| ISO virtual filesystem | **Working** | `iso_vfs.c` |
-| Direct3D 12 rendering | **In progress** | RSX backend in the runtime |
-| Input | **Working** | Keyboard + XInput |
-| Gameplay & A/V sync | **Not tested** | â€” |
-| Online / DLC | **Not tested** | â€” |
 
 ---
 
