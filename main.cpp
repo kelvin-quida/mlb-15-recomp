@@ -214,6 +214,67 @@ static void present_guest_frame(void)
 static HANDLE g_rsx_ready_evt = NULL;
 static int    g_rsx_ok = 0;
 
+#ifdef _WIN32
+struct FindD3D12WindowCtx {
+    HWND hwnd;
+};
+
+static BOOL CALLBACK find_d3d12_window_cb(HWND hwnd, LPARAM lp)
+{
+    char cls[64] = {};
+    if (GetClassNameA(hwnd, cls, sizeof(cls)) > 0 && strcmp(cls, "ps3recomp_d3d12") == 0) {
+        ((FindD3D12WindowCtx*)lp)->hwnd = hwnd;
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static void apply_window_resolution_win32(void)
+{
+    const char* fs_env = getenv("PS3_FULLSCREEN");
+    const char* w_env  = getenv("PS3_WINDOW_WIDTH");
+    const char* h_env  = getenv("PS3_WINDOW_HEIGHT");
+    int fullscreen = (fs_env && atoi(fs_env) != 0) ? 1 : 0;
+    int req_w = w_env ? atoi(w_env) : 0;
+    int req_h = h_env ? atoi(h_env) : 0;
+    if (!fullscreen && (req_w <= 0 || req_h <= 0 || (req_w == WINDOW_WIDTH && req_h == WINDOW_HEIGHT)))
+        return;
+
+    FindD3D12WindowCtx ctx = { NULL };
+    EnumThreadWindows(GetCurrentThreadId(), find_d3d12_window_cb, (LPARAM)&ctx);
+    if (!ctx.hwnd) return;
+
+    HMONITOR mon = MonitorFromWindow(ctx.hwnd, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi = {};
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoA(mon, &mi)) return;
+
+    if (fullscreen) {
+        LONG_PTR style = GetWindowLongPtrA(ctx.hwnd, GWL_STYLE);
+        style = (style & ~(LONG_PTR)WS_OVERLAPPEDWINDOW) | WS_POPUP | WS_VISIBLE;
+        SetWindowLongPtrA(ctx.hwnd, GWL_STYLE, style);
+        int mw = mi.rcMonitor.right  - mi.rcMonitor.left;
+        int mh = mi.rcMonitor.bottom - mi.rcMonitor.top;
+        SetWindowPos(ctx.hwnd, HWND_TOP, mi.rcMonitor.left, mi.rcMonitor.top, mw, mh,
+                     SWP_FRAMECHANGED | SWP_NOACTIVATE);
+        return;
+    }
+
+    RECT wr = { 0, 0, (LONG)req_w, (LONG)req_h };
+    DWORD style   = (DWORD)GetWindowLongPtrA(ctx.hwnd, GWL_STYLE);
+    DWORD exstyle = (DWORD)GetWindowLongPtrA(ctx.hwnd, GWL_EXSTYLE);
+    AdjustWindowRectEx(&wr, style, FALSE, exstyle);
+    int ww = wr.right - wr.left;
+    int wh = wr.bottom - wr.top;
+    int work_w = mi.rcWork.right  - mi.rcWork.left;
+    int work_h = mi.rcWork.bottom - mi.rcWork.top;
+    int x = mi.rcWork.left + (work_w - ww) / 2;
+    int y = mi.rcWork.top  + (work_h - wh) / 2;
+    if (y < mi.rcWork.top) y = mi.rcWork.top;
+    SetWindowPos(ctx.hwnd, NULL, x, y, ww, wh, SWP_NOZORDER | SWP_NOACTIVATE);
+}
+#endif
+
 static DWORD WINAPI frame_clock(LPVOID)
 {
     const char* title = getenv("PS3_TITLE");
@@ -222,6 +283,9 @@ static DWORD WINAPI frame_clock(LPVOID)
     fprintf(stderr, "[rsx] initializing %s backend...\n", RSX_BACKEND_NAME);
     fflush(stderr);
     int rsx_ok = (rsx_backend_init(WINDOW_WIDTH, WINDOW_HEIGHT, title) == 0);
+#ifdef _WIN32
+    if (rsx_ok) apply_window_resolution_win32();
+#endif
     g_rsx_ok = rsx_ok;
     if (g_rsx_ready_evt) SetEvent(g_rsx_ready_evt);
     fprintf(stderr, "[rsx] %s backend init %s\n", RSX_BACKEND_NAME,
@@ -933,6 +997,14 @@ int main(int argc, char** argv)
 
 #ifdef _WIN32
 #pragma comment(lib, "winmm.lib")
+    /* Make physical pixel resolutions (720p/1080p/1440p/4K) exact under Windows DPI scaling. */
+    {
+        HMODULE u32 = GetModuleHandleA("user32.dll");
+        typedef BOOL(WINAPI* SetDpiCtxFn)(HANDLE);
+        SetDpiCtxFn set_ctx = u32 ? (SetDpiCtxFn)GetProcAddress(u32, "SetProcessDpiAwarenessContext") : NULL;
+        if (!set_ctx || !set_ctx((HANDLE)(LONG_PTR)-4 /* PER_MONITOR_AWARE_V2 */))
+            SetProcessDPIAware();
+    }
     /* 1 ms timer resolution. The default granularity is about 15.6 ms, which
      * inflates every shorter wait the title makes and throttles the whole
      * thing. POSIX timers are already fine-grained. */

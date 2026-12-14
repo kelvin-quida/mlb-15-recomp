@@ -12,3 +12,5 @@ spu_images/
 *.BIN
 __pycache__/
 build_edge_repro/
+
+build_launcher/
