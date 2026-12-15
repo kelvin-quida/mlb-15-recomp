@@ -1,4 +1,4 @@
 [submodule "ps3recomp"]
 	path = ps3recomp
 	url = https://github.com/kelvin-quida/ps3recomp.git
-	branch = mlb15-recomp
+	branch = codex/mlb-recomp
