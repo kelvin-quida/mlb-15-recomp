@@ -75,6 +75,10 @@ message(STATUS "Lifted sources:  ${RECOMP_SOURCE_COUNT} file(s)")
 # different reason. add_subdirectory hands all of that over with the target.
 add_subdirectory("${PS3RECOMP_DIR}" "${CMAKE_BINARY_DIR}/ps3recomp_sdk"
                  EXCLUDE_FROM_ALL)
+# Both MLB ports register the fixed-buffer WWS policy as image 1.
+target_compile_definitions(ps3recomp_runtime PRIVATE PS3RECOMP_WWS_FIXED_POLICY_IMAGE=1)
+set_property(SOURCE "${PS3RECOMP_DIR}/runtime/spu/spu_dispatch_mt.c" APPEND
+    PROPERTY COMPILE_DEFINITIONS PS3RECOMP_WWS_FIXED_POLICY_IMAGE=1)
 
 # ---------------------------------------------------------------------------
 # The HLE NID table
