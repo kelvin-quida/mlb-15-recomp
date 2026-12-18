@@ -1,3 +1,13 @@
+# MLB 15 Recomp 0.6.1
+
+- Fixed saves in Franchise and Road to the Show. The runtime replaces the slot after the new save finishes writing, so repeated saves keep a single progress file.
+- If 0.6.0 left duplicate files in a slot, choose **Continue** to recover the latest recorded progress. Save again from **Options → Data Utility → Save** to replace the old copies once the new save succeeds.
+- Verified both modes by recovering existing slots, making progress, saving, and returning through **Continue**. Franchise kept its calendar advance and Road to the Show kept the training upgrade.
+
+Runtime `ps3recomp @ 7a1aca1`.
+
+---
+
 # MLB 15 Recomp 0.6.0
 
 Windows update with RecompLauncher support and fixes for stadium video boards and Broadcast presentation.
