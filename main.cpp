@@ -136,6 +136,7 @@ void     cellSpurs_diag_dump(const char* why, uint32_t getoff, uint32_t put);
  * so the frame clock below is backend-agnostic. */
 #if defined(_WIN32)
 extern "C" int  rsx_d3d12_backend_init(uint32_t w, uint32_t h, const char* title);
+extern "C" void rsx_d3d12_backend_set_main_rt_readback_range(uint32_t io_offset, uint32_t bytes);
 extern "C" void rsx_d3d12_backend_present(void);
 extern "C" int  rsx_d3d12_backend_pump_messages(void);
 #  define rsx_backend_init    rsx_d3d12_backend_init
@@ -1187,6 +1188,13 @@ int main(int argc, char** argv)
     printf("=== MLB 15: The Show (ps3recomp) ===\n");
 #ifdef _WIN32
     resolve_game_files_win32(eboot_arg, has_cli_eboot, headless_launcher);
+    /* The stadium video boards render their source and its mip chain into
+     * WWS compression scratch in the first RSX IO mapping. Other offscreen
+     * passes can alias live guest heap allocations during Broadcast cuts. */
+    constexpr uint32_t board_scratch_start = 0x00015100u;
+    constexpr uint32_t board_scratch_end = 0x002C0100u;
+    rsx_d3d12_backend_set_main_rt_readback_range(board_scratch_start,
+                                                board_scratch_end - board_scratch_start);
 #endif
     g_rsx_ready_evt = CreateEventA(NULL, TRUE, FALSE, NULL);
     CreateThread(NULL, 4u * 1024 * 1024, frame_clock, NULL, 0, NULL);

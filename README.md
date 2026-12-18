@@ -32,7 +32,7 @@ Instead of traditional dynamic emulation, the project uses the **[ps3recomp](htt
 
 ## Stats
 
-> **Current Stage (`0.5.0`): Stage 6 / 6 — Feature-Complete & Native Polish (In Progress)**  
+> **Current Stage (`0.6.0`): Stage 6 / 6 — Feature-Complete & Native Polish (In Progress)**\
 > Stages 1–5 are complete for offline play; active work focuses on native PC polish and remaining shader/rendering edge cases (online/PSN services remain stubbed).
 
 | Stage | Status | Project State |
