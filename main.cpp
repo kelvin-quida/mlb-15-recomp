@@ -41,6 +41,10 @@
 #include "port_extension.h"   /* optional build extensions (PORT_EXTENSIONS) */
 #include "iso_vfs.h"
 
+#ifdef PS3RECOMP_PAD_USE_SDL3
+#include "cellPad.h"
+#endif
+
 #ifdef _WIN32
 #include <commdlg.h>
 #include <shlobj.h>
@@ -1241,6 +1245,10 @@ int main(int argc, char** argv)
     ppu_fs_register();       /* cellFs over the game directory */
     mlb_register_stubs();    /* MLB 15 NID bridges & stubs */
     lv2_init_syscalls();     /* the lv2 syscall table */
+
+#ifdef PS3RECOMP_PAD_USE_SDL3
+    cellPadHostInit();
+#endif
 
     /* Install the guest-callback hook, then start the frame clock. It no-ops
      * until the title registers its vblank and flip handlers during init. */
