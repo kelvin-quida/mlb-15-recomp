@@ -1,3 +1,26 @@
+# MLB 15 Recomp 0.6.0
+
+Windows update with RecompLauncher support and fixes for stadium video boards and Broadcast presentation.
+
+### Launcher and performance
+
+- Run MLB 15 from RecompLauncher and configure resolution, window mode, VSync and texture filtering there. The release archive includes the launcher manifest, and the game uses RecompLauncher's data directory when launched through it.
+- Added support for decrypted PS3 ISOs. ISO users still need a decrypted `EBOOT.ELF`.
+- Compiled D3D12 shaders are cached on disk and reused on later launches.
+
+### Stadium and Broadcast fixes
+
+- Restored the stadium video boards during the opening presentation and live play. At Chase Field, the main board shows batter stats and the side boards show both lineups.
+- Fixed the main board's ball and strike counts freezing while the HUD continued to update.
+- Fixed a black-screen freeze during the Broadcast transition after the defensive lineup. Broadcast now returns to the field and advances to the next batter.
+- The shared D3D12 renderer supports a port-configured readback range and tracks SPU writes to refresh video board textures. The same fix updated the Chase Field count during Broadcast play in both MLB 15 and MLB 16 in testing.
+
+The Windows verification run passed all 42 ps3recomp CTest cases, the standalone RSX checks, and startup smoke tests in both games. In-match validation covered the Chase Field boards and the return to play after a Broadcast transition.
+
+Runtime `ps3recomp @ 411e95f`.
+
+---
+
 # MLB 15 Recomp 0.5.0
 
 Quality-of-life and visuals update for *MLB 15: The Show* (`BCUS00236`): introduces a dedicated Windows **Launcher** (`MLB15Launcher.exe`) so you can set up and start the game with a click, alongside **native HD/4K internal resolution scaling**, **borderless fullscreen**, and **crisp Windows DPI support**.
