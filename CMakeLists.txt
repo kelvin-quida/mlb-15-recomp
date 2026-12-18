@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 project(MLB15Recomp
-    VERSION 0.6.1
+    VERSION 0.7.0
     LANGUAGES C CXX
     DESCRIPTION "MLB 15: The Show (BCUS00236) PC Port (ps3recomp)"
 )
@@ -70,9 +70,11 @@ message(STATUS "Lifted sources:  ${RECOMP_SOURCE_COUNT} file(s)")
 # ---------------------------------------------------------------------------
 # Built from source as a subdirectory rather than imported as a prebuilt
 # archive. A static library carries none of its own link requirements, so an
-# imported one arrives without SDL2, pthreads, the Metal frameworks or the
-# Winsock/XInput imports -- the link then fails on every platform for a
-# different reason. add_subdirectory hands all of that over with the target.
+# imported one arrives without SDL, pthreads, the Metal frameworks or the
+# Windows system libraries. add_subdirectory carries these dependencies.
+if(WIN32)
+    set(PS3RECOMP_PAD_USE_SDL3 ON)
+endif()
 add_subdirectory("${PS3RECOMP_DIR}" "${CMAKE_BINARY_DIR}/ps3recomp_sdk"
                  EXCLUDE_FROM_ALL)
 # Both MLB ports register the fixed-buffer WWS policy as image 1.
@@ -256,6 +258,7 @@ set_target_properties(${PROJECT_NAME} PROPERTIES LINKER_LANGUAGE CXX)
 # anything a POSIX linker can find; the D3D12 backend's own imports come in
 # through the #pragma comment(lib) in libs/video/rsx_d3d12_backend.c.
 if(WIN32)
+    target_include_directories(${PROJECT_NAME} PRIVATE "${PS3RECOMP_DIR}/libs/input")
     target_link_libraries(${PROJECT_NAME} PRIVATE
         dbghelp
         user32

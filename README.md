@@ -32,7 +32,7 @@ Instead of traditional dynamic emulation, the project uses the **[ps3recomp](htt
 
 ## Stats
 
-> **Current Stage (`0.6.1`): Stage 6 / 6 — Feature-Complete & Native Polish (In Progress)**\
+> **Current Stage (`0.7.0`): Stage 6 / 6 — Feature-Complete & Native Polish (In Progress)**\
 > Stages 1–5 are complete for offline play; active work focuses on native PC polish and remaining shader/rendering edge cases (online/PSN services remain stubbed).
 
 | Stage | Status | Project State |
@@ -52,7 +52,8 @@ Instead of traditional dynamic emulation, the project uses the **[ps3recomp](htt
 - **Language:** C++ / C (MSVC on Windows x64)
 - **Build System:** CMake + Ninja
 - **Graphics:** RSX â†’ Direct3D 12
-- **Input:** XInput + keyboard
+- **Input on Windows:** SDL3 gamepads (Xbox, DualShock 4 and DualSense), with a keyboard fallback on player 1.
+- **DualShock 3 on Windows:** Use [DsHidMini](https://github.com/nefarius/DsHidMini) in [SXS mode](https://docs.nefarius.at/projects/DsHidMini/v3/HID-Device-Modes-Explained/) or the Sony SIXAXIS driver. For Bluetooth with DsHidMini, also use [BthPS3](https://github.com/nefarius/BthPS3).
 - **Analysis tooling:** Python scripts in `analysis/`
 
 ---
@@ -91,6 +92,8 @@ Instead of traditional dynamic emulation, the project uses the **[ps3recomp](htt
    cmake -B build -G Ninja -DPS3RECOMP_DIR=ps3recomp
    cmake --build build
    ```
+
+   On Windows, CMake downloads SDL3 on the first configure and links it into the game executable.
 
 5. **Run:**
    ```powershell

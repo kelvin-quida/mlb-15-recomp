@@ -1,3 +1,18 @@
+# MLB 15 Recomp 0.7.0
+
+- Added SDL3 gamepad support on Windows. DualSense and DualShock 4 can connect over USB or Bluetooth through their native HIDAPI drivers.
+- Added DualShock 3 support through the Sony SIXAXIS driver or [DsHidMini in SXS mode](https://docs.nefarius.at/projects/DsHidMini/v3/HID-Device-Modes-Explained/). For Bluetooth with DsHidMini, use [BthPS3](https://github.com/nefarius/BthPS3).
+- Xbox controllers remain supported, and the existing keyboard controls are available when player 1 has no controller. A controller that reconnects can reclaim its previous player slot if it is still free.
+- SDL3 is statically linked into the Windows executable.
+
+Validation covered controller mapping, sticks, rumble, reconnection and keyboard fallback with virtual devices. Physical DualSense, DualShock 4 and DualShock 3 testing is pending.
+
+The shared runtime passed all 42 CTest cases, the standalone RSX tests and the Windows PPU scaffold check. MLB 15 and MLB 16 both passed 35-second startup and rendering checks.
+
+Runtime `ps3recomp @ 2c34f37`.
+
+---
+
 # MLB 15 Recomp 0.6.1
 
 - Fixed saves in Franchise and Road to the Show. The runtime replaces the slot after the new save finishes writing, so repeated saves keep a single progress file.
