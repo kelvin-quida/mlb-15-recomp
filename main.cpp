@@ -453,6 +453,42 @@ static bool alloc_guest_vm(void)
     return vm_base != nullptr;
 }
 
+static void disable_mlb15_depth_of_field(uint32_t entry)
+{
+    const char* depth_of_field = getenv("MLB15_DEPTH_OF_FIELD");
+    if (entry != 0x01002230 || (depth_of_field && strcmp(depth_of_field, "1") == 0))
+        return;
+
+    // BCUS00236 v01.00 has four depth-of-field shaders. Export the sharp
+    // scene color already sampled from texture unit 0 in place of the blend.
+    // RSX instruction words have their 16-bit halves swapped.
+    struct FragmentExport {
+        uint32_t address;
+        uint32_t original[4];
+        uint32_t sharp_color_source;
+    };
+    static constexpr FragmentExport exports[] = {
+        {0x01071170, {0x1E810440, 0x01041C9C, 0xC9000021, 0xC8080001}, 0xC8081C9D},
+        {0x01071530, {0x1E810440, 0x01041C9C, 0xC9000021, 0xC8080001}, 0xC8081C9D},
+        {0x010718F0, {0x1E810440, 0x01041C9C, 0xC9000021, 0xC8080001}, 0xC8081C9D},
+        {0x01071DC0, {0x1E810440, 0x01081C9C, 0xC9040021, 0xC9000001}, 0xC80C1C9D},
+    };
+
+    for (const auto& shader : exports) {
+        for (uint32_t word = 0; word < 4; ++word) {
+            if (vm_read32(shader.address + word * 4) != shader.original[word])
+                return;
+        }
+    }
+    for (const auto& shader : exports) {
+        vm_write32(shader.address, 0x1E810140);
+        vm_write32(shader.address + 4, shader.sharp_color_source);
+        vm_write32(shader.address + 8, 0xC8000001);
+        vm_write32(shader.address + 12, 0xC8000001);
+    }
+    printf("[video] Cinematic depth of field disabled\n");
+}
+
 /* ---------------------------------------------------------------------------
  * Main
  * -----------------------------------------------------------------------*/
@@ -1227,6 +1263,7 @@ int main(int argc, char** argv)
         fprintf(stderr, "ERROR: could not load %s\n", eboot_arg);
         return headless_launcher ? 2 : 1;
     }
+    disable_mlb15_depth_of_field(entry);
 
     derive_vfs_root(eboot_arg);
     printf("[boot] VFS root: %s\n", ppu_vfs_root);

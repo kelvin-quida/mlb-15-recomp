@@ -102,6 +102,8 @@ Instead of traditional dynamic emulation, the project uses the **[ps3recomp](htt
    .\Play_MLB15.bat
    ```
 
+Cinematic depth of field is disabled by default in the base disc build (BCUS00236) to keep camera transitions sharp. Set `MLB15_DEPTH_OF_FIELD=1` before launching to restore the original blur.
+
 ---
 
 ## Project Structure

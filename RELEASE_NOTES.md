@@ -1,3 +1,23 @@
+# MLB 15 Recomp 0.7.1
+
+## Sharper camera transitions and broadcast graphics
+
+Camera transitions now keep the scene in focus by default. During player introductions, stat cards such as Madison Bumgarner's are easier to read because the text no longer has the doubled outlines caused by the blur. Set `MLB15_DEPTH_OF_FIELD=1` before launching to restore the original cinematic effect.
+
+## Cleaner rendering around projected shadows
+
+The updated shared runtime prevents invalid shadow coordinates from distorting scene colors.
+
+## Windows download
+
+Get `MLB15Recomp-0.7.1-win64.zip` from the release assets. It includes the Windows x64 game executable and the standalone launcher.
+
+Verified the original and corrected 720p broadcast presentation in a Royals vs. Giants exhibition at AT&T Park.
+
+Runtime `ps3recomp @ 5ef96ff3`.
+
+---
+
 # MLB 15 Recomp 0.7.0
 
 - Added SDL3 gamepad support on Windows. DualSense and DualShock 4 can connect over USB or Bluetooth through their native HIDAPI drivers.
