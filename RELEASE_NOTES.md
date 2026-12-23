@@ -1,3 +1,21 @@
+# MLB 15 Recomp 0.7.3
+
+## Much faster loading times from PS3 ISO images
+
+Optimized the built-in PS3 ISO reader (`iso_vfs.c`) to read contiguous 128 KB blocks instead of individual 2 KB sectors with OS read-ahead disabled, and upgraded the decrypted cache from 2 MB direct-mapped to a 16 MB LRU block cache. This eliminates severe slowdowns on DRAM-less SATA SSDs and hard drives when booting, opening menus, or loading into stadiums and matches (measured sequential ISO read throughput improved from 1.9 MB/s to 336 MB/s on a WD Green SATA SSD, cutting main-thread boot `cellFsRead` time from 13.5 s to 0.38 s).
+
+## Shared stadium lighting fix
+
+Updates the pinned shared runtime to `ps3recomp @ 787b905e`, bringing in the D3D12 small MAIN-RAM render target readback fix for natural stadium lighting.
+
+## Windows download
+
+Download **MLB15Recomp-0.7.3-win64.zip** from the release assets. It includes the Windows x64 game executable and the standalone launcher.
+
+Verified with byte-for-byte ISO decryption, multi-extent 4 GiB boundary, and EOF tests plus a 30-second live MLB 15 boot trace. Shared runtime `ps3recomp @ 787b905e`.
+
+---
+
 # MLB 15 Recomp 0.7.2
 
 ## Team logos update when you switch teams
