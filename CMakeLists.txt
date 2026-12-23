@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 project(MLB15Recomp
-    VERSION 0.7.1
+    VERSION 0.7.2
     LANGUAGES C CXX
     DESCRIPTION "MLB 15: The Show (BCUS00236) PC Port (ps3recomp)"
 )

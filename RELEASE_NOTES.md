@@ -1,3 +1,21 @@
+# MLB 15 Recomp 0.7.2
+
+## Team logos update when you switch teams
+
+The team selection screen now shows the correct logo as you cycle through teams. The fix prevents parts of the previous team's logo from carrying over to the next one.
+
+## Correct team logos in 3D lineup presentations
+
+Team logos update correctly on the 3D lineup graphics shown during a game. We checked team switching and the lineup presentation in a Blue Jays vs. Giants exhibition using Broadcast mode.
+
+## Windows download
+
+Download **MLB15Recomp-0.7.2-win64.zip** from the release assets. It includes the Windows x64 game executable and the standalone launcher.
+
+All 42 shared runtime tests and the startup checks for both games passed. Shared runtime `ps3recomp @ f7a36fdc`.
+
+---
+
 # MLB 15 Recomp 0.7.1
 
 ## Sharper camera transitions and broadcast graphics
