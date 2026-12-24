@@ -1,3 +1,13 @@
+# MLB 15 Recomp 0.8.1
+
+- Added the MLB 15 icon to the Windows launcher and game executable. The icon is embedded in both files at build time and appears in File Explorer.
+
+Download **MLB15Recomp-0.8.1-win64.zip** from the release assets.
+
+Runtime: `ps3recomp @ 2e5c9167`.
+
+---
+
 # MLB 15 Recomp 0.8.0
 
 ## Play matches above 60 FPS (with menus kept at 60 FPS)

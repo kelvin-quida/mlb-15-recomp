@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 project(MLB15Recomp
-    VERSION 0.8.0
+    VERSION 0.8.1
     LANGUAGES C CXX
     DESCRIPTION "MLB 15: The Show (BCUS00236) PC Port (ps3recomp)"
 )
@@ -225,11 +225,10 @@ if(SPU_SOURCES)
     endif()
 endif()
 
-# app.rc carries the icon, the version block and the manifest, and needs a
-# resource compiler. Listing it as a source on a host that has none is not a
-# link error, it is a "no rule to make" for a file nothing can consume.
-if(WIN32 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/app.rc")
-    target_sources(${PROJECT_NAME} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/app.rc")
+if(WIN32)
+    enable_language(RC)
+    set_source_files_properties(app.rc PROPERTIES OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/launcher/assets/app.ico")
+    target_sources(${PROJECT_NAME} PRIVATE app.rc)
 endif()
 
 target_include_directories(${PROJECT_NAME} PRIVATE

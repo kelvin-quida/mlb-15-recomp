@@ -9,7 +9,9 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 # iso_vfs.c is the runtime's own ISO reader, reused as-is (read-only) to pull EBOOT.BIN out of the ISO.
-add_executable(MLB15Launcher WIN32 main.cpp launcher.rc ../iso_vfs.c)
+set_source_files_properties(../app.rc PROPERTIES OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/assets/app.ico")
+add_executable(MLB15Launcher WIN32 main.cpp launcher.rc ../app.rc ../iso_vfs.c)
+target_include_directories(MLB15Launcher PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/..")
 target_compile_definitions(MLB15Launcher PRIVATE UNICODE _UNICODE WINVER=0x0A00 _WIN32_WINNT=0x0A00)
 target_link_libraries(MLB15Launcher PRIVATE gdiplus ole32 shell32 shlwapi dwmapi bcrypt user32 gdi32 advapi32)
 if(MSVC)
