@@ -401,10 +401,21 @@ static void Validate() {
             add(L_OK, L"ISO image: " + BaseOf(g.source) + L" (" + FormatSize(sz) + L")");
 
         g.dkey = ReadDkeySidecar(g.source);
+        unsigned char s0hdr[4] = {};
+        DWORD s0n = 0;
+        bool hasS0 = ReadBytes(g.source, 0, s0hdr, 4, &s0n) && s0n == 4;
+        uint32_t nreg = hasS0
+            ? (((uint32_t)s0hdr[0] << 24) | ((uint32_t)s0hdr[1] << 16) |
+               ((uint32_t)s0hdr[2] << 8)  |  (uint32_t)s0hdr[3])
+            : 0;
         if (!g.dkey.empty())
             add(L_OK, L"Disc key loaded from the .dkey file next to the ISO.");
+        else if (hasS0 && nreg == 0)
+            add(L_OK, L"Decrypted ISO (no .dkey needed).");
+        else if (hasS0 && nreg > 0)
+            add(L_FAIL, L"Encrypted ISO requires a .dkey file next to it.");
         else
-            add(L_WARN, L"No .dkey file found (not needed for decrypted ISOs; encrypted Redump ISOs require <name>.dkey).");
+            add(L_WARN, L"No .dkey file found (Redump ISOs need .dkey).");
     } else if (DirExists(g.source)) {
         g.dumpRoot = NormalizeDumpRoot(g.source);
         std::wstring game = Join(g.dumpRoot, L"PS3_GAME");
