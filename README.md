@@ -106,7 +106,7 @@ Instead of traditional dynamic emulation, the project uses the **[ps3recomp](htt
    ```powershell
    $env:PS3_ISO_PATH = "C:\path\to\MLB 15 - The Show (USA).iso"
    $env:PS3_ISO_DKEY = "<your disc key>"
-   .\Play_MLB15.bat
+   .\bat\Play_MLB15.bat
    ```
 
 Cinematic depth of field is disabled by default in the base disc build (BCUS00236) to keep camera transitions sharp. Set `MLB15_DEPTH_OF_FIELD=1` before launching to restore the original blur.
@@ -139,7 +139,7 @@ Close the game after the capture window to generate reports under `build/profili
 â”œâ”€â”€ guest_arena.h         # Guest memory arena (4 GB aligned)
 â”œâ”€â”€ iso_vfs.c / .h        # ISO-backed virtual filesystem
 â”œâ”€â”€ main.cpp              # Entry point
-â”œâ”€â”€ Play_MLB15.bat        # Launcher
+â”œâ”€â”€ bat/                  # Launch scripts (Play_MLB15*.bat)
 â”œâ”€â”€ port_extension.cpp/.h # MLB 15-specific runtime extensions
 â””â”€â”€ stubs.cpp             # HLE bridges for unimplemented functions
 ```

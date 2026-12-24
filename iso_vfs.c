@@ -350,19 +350,14 @@ int ps3_iso_init(const char* iso_path, const char* dkey_hex) {
     if (!iso_path || !*iso_path) {
         iso_path = getenv("PS3_ISO_PATH");
         if (!iso_path || !*iso_path) {
-            const char* vfs_env = getenv("PS3_VFS_ROOT");
-            if (getenv("RECOMPLAUNCHER") || (vfs_env && *vfs_env && strcmp(vfs_env, "vfs") != 0)) {
-                s_active = 0;
-                s_init_state = 2;
-                return -1;
-            }
-            iso_path = "E:\\mlb\\MLB 15 - The Show (USA).iso";
+            fprintf(stderr, "[iso_vfs] No ISO path configured (set PS3_ISO_PATH)\n");
+            s_active = 0;
+            s_init_state = 2;
+            return -1;
         }
     }
     if (!dkey_hex || !*dkey_hex) {
         dkey_hex = getenv("PS3_ISO_DKEY");
-        if (!dkey_hex || !*dkey_hex)
-            dkey_hex = "REDACTED_DISC_KEY";
     }
 
     s_iso_handle = CreateFileA(iso_path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
@@ -439,6 +434,18 @@ int ps3_iso_init(const char* iso_path, const char* dkey_hex) {
                 BCryptCloseAlgorithmProvider(s_aes_alg, 0);
                 s_aes_alg = NULL;
             }
+        } else if (!s_aes_key) {
+            fprintf(stderr, "[iso_vfs] Encrypted PS3 ISO requires a disc key "
+                            "(place <name>.dkey next to the ISO or set PS3_ISO_DKEY).\n");
+            free(s_cache_data); s_cache_data = NULL;
+            free(s_raw_buf); s_raw_buf = NULL;
+            free(s_entries); s_entries = NULL;
+            if (s_aes_alg) { BCryptCloseAlgorithmProvider(s_aes_alg, 0); s_aes_alg = NULL; }
+            CloseHandle(s_iso_handle);
+            s_iso_handle = INVALID_HANDLE_VALUE;
+            s_active = 0;
+            s_init_state = 2;
+            return -1;
         }
         if (nreg > MAX_UNENC_REG) nreg = MAX_UNENC_REG;
         s_unenc_count = nreg;

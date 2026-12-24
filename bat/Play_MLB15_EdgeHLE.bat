@@ -1,17 +1,14 @@
 @echo off
 setlocal
-cd /d "%~dp0"
-
-if not defined PS3_ISO_DKEY (
-    set "PS3_ISO_DKEY=REDACTED_DISC_KEY"
-)
+cd /d "%~dp0.."
+set "ROOT=%CD%"
 
 set "EDGE_HLE=1"
 set "EDGE_HLE_STATS=1"
 set "PERF=1"
-set "HLE_LOG=%~dp0build\edge_hle_on.log"
+set "HLE_LOG=%ROOT%\build\edge_hle_on.log"
 
-if not exist "%~dp0build" mkdir "%~dp0build"
+if not exist "%ROOT%\build" mkdir "%ROOT%\build"
 
 echo ========================================================
 echo  MLB 15: The Show (BCUS00236) - Edge HLE Mode (ON)
@@ -28,7 +25,7 @@ echo  depois feche o jogo normalmente para ver o resumo.
 echo ========================================================
 echo.
 
-"%~dp0build\MLB15Recomp.exe" %* > "%HLE_LOG%" 2>&1
+"%ROOT%\build\MLB15Recomp.exe" %* > "%HLE_LOG%" 2>&1
 set "EXIT_CODE=%ERRORLEVEL%"
 
 echo.

@@ -106,15 +106,17 @@ try {
 
     Copy-Item "recomplauncher.json", "LICENSE", "README.md", "RELEASE_NOTES.md", "THIRD_PARTY_NOTICES.md" $pkgDir -Force
 
-    $trackedBats = @(& git ls-files "Play_MLB15*.bat" 2>$null)
+    $trackedBats = @(& git ls-files "bat/Play_MLB15*.bat" 2>$null)
     if ($LASTEXITCODE -eq 0 -and $trackedBats.Count -gt 0) {
+        New-Item -ItemType Directory -Force (Join-Path $pkgDir "bat") | Out-Null
         foreach ($bat in $trackedBats) {
             if (Test-Path -LiteralPath $bat) {
-                Copy-Item -LiteralPath $bat -Destination $pkgDir -Force
+                Copy-Item -LiteralPath $bat -Destination (Join-Path $pkgDir "bat") -Force
             }
         }
-    } else {
-        Copy-Item "Play_MLB15*.bat" $pkgDir -Force
+    } elseif (Test-Path -LiteralPath "bat") {
+        New-Item -ItemType Directory -Force (Join-Path $pkgDir "bat") | Out-Null
+        Copy-Item "bat\Play_MLB15*.bat" (Join-Path $pkgDir "bat") -Force
     }
 
     $runtimeState = if ($info.SubDirty -or $info.SubMismatched) { "dirty (-AllowDirty)" } else { "clean" }

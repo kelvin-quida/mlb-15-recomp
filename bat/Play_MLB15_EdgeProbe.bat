@@ -1,19 +1,16 @@
 @echo off
 setlocal
-cd /d "%~dp0"
-
-if not defined PS3_ISO_DKEY (
-    set "PS3_ISO_DKEY=REDACTED_DISC_KEY"
-)
+cd /d "%~dp0.."
+set "ROOT=%CD%"
 
 set "PERF=1"
 set "EDGE_PROF=1"
-set "EDGE_DUMP=%~dp0build\edge_dumps"
+set "EDGE_DUMP=%ROOT%\build\edge_dumps"
 set "EDGE_DUMP_MAX=32"
 set "EDGE_DUMP_MIN_VERTS=1"
 set "EDGE_DUMP_SKIP=0"
 set "EDGE_DUMP_UNIQUE=1"
-set "EDGE_LOG=%~dp0build\edge_probe.log"
+set "EDGE_LOG=%ROOT%\build\edge_probe.log"
 
 if not exist "%EDGE_DUMP%" mkdir "%EDGE_DUMP%"
 del /q "%EDGE_DUMP%\job_*.edgebin" "%EDGE_DUMP%\job_*.txt" 2>nul
@@ -35,7 +32,7 @@ echo    python tools\inspect_edge_dump.py "%EDGE_DUMP%"
 echo ========================================================
 echo.
 
-"%~dp0build\MLB15Recomp.exe" %* > "%EDGE_LOG%" 2>&1
+"%ROOT%\build\MLB15Recomp.exe" %* > "%EDGE_LOG%" 2>&1
 set "EXIT_CODE=%ERRORLEVEL%"
 
 echo.

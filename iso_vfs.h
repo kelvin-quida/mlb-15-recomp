@@ -8,8 +8,9 @@
 extern "C" {
 #endif
 
-/* Initialize the Redump PS3 ISO VFS (idempotent).
- * Uses PS3_ISO_PATH / PS3_ISO_DKEY env vars if set, or built-in defaults.
+/* Initialize the PS3 ISO VFS (idempotent).
+ * Uses PS3_ISO_PATH / PS3_ISO_DKEY env vars if set.
+ * Decrypted ISOs (no region table) need no key; encrypted Redump ISOs require a disc key.
  * Returns 0 on success, -1 if ISO not available. */
 int ps3_iso_init(const char* iso_path, const char* dkey_hex);
 

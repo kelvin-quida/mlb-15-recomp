@@ -865,9 +865,6 @@ static void resolve_game_files_win32(const char*& eboot_arg, bool has_cli_eboot,
         } else if (dir_exists_win32(dump_dir)) {
             normalize_dump_root(dump_dir, sizeof(dump_dir));
             _putenv_s("PS3_VFS_ROOT", dump_dir);
-        } else if (file_exists_win32("E:\\mlb\\MLB 15 - The Show (USA).iso")) {
-            snprintf(iso_buf, sizeof(iso_buf), "E:\\mlb\\MLB 15 - The Show (USA).iso");
-            _putenv_s("PS3_ISO_PATH", iso_buf);
         } else if (dir_exists_win32("vfs\\PS3_GAME\\USRDIR") && file_exists_win32("vfs\\PS3_GAME\\USRDIR\\EBOOT.ELF")) {
             snprintf(dump_dir, sizeof(dump_dir), "vfs");
         } else {

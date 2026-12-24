@@ -1,10 +1,7 @@
 @echo off
 setlocal
-cd /d "%~dp0"
-
-if not defined PS3_ISO_DKEY (
-    set "PS3_ISO_DKEY=REDACTED_DISC_KEY"
-)
+cd /d "%~dp0.."
+set "ROOT=%CD%"
 
 echo ========================================================
 echo  MLB 15: The Show (BCUS00236) - Windows x64 Port
@@ -22,8 +19,8 @@ echo  de dump (PS3_GAME) e o EBOOT.ELF descriptografado.
 echo ========================================================
 echo.
 
-set "GAME_EXE=%~dp0build\MLB15Recomp.exe"
-if exist "%~dp0MLB15Recomp.exe" set "GAME_EXE=%~dp0MLB15Recomp.exe"
+set "GAME_EXE=%ROOT%\build\MLB15Recomp.exe"
+if exist "%ROOT%\MLB15Recomp.exe" set "GAME_EXE=%ROOT%\MLB15Recomp.exe"
 "%GAME_EXE%" %*
 if errorlevel 1 pause
 endlocal

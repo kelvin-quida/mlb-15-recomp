@@ -15,7 +15,7 @@ Copy `MLB15Launcher.exe` next to `MLB15Recomp.exe` (it also finds `build\MLB15Re
 
 | Input | Supported | Notes |
 | --- | --- | --- |
-| `.iso` | Yes | Read in place by `iso_vfs` (`PS3_ISO_PATH`). No extraction. Optional `<name>.dkey` next to the ISO; otherwise the runtime's built-in disc key is used. |
+| `.iso` | Yes | Read in place by `iso_vfs` (`PS3_ISO_PATH`). No extraction. Decrypted ISOs need no key; encrypted Redump ISOs require `<name>.dkey` next to the ISO (or `PS3_ISO_DKEY`). |
 | Extracted folder | Yes | Folder containing `PS3_GAME` (or `PS3_GAME` itself). Needs `PARAM.SFO` (BCUS00236) and `USRDIR\SPECIALWAD*.SDAT`. Passed as `PS3_VFS_ROOT`. |
 | **Decrypted `EBOOT.ELF`** | **Always required** | The recompiled code is loaded from the ELF, so neither the ISO nor the dump's encrypted `EBOOT.BIN` is enough. Auto-detected from `PS3_GAME\USRDIR`, next to the ISO, or `input\EBOOT.ELF`; otherwise browse for it. |
 

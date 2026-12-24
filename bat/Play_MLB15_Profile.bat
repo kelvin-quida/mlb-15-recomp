@@ -1,13 +1,10 @@
 @echo off
 setlocal
-cd /d "%~dp0"
-
-if not defined PS3_ISO_DKEY (
-    set "PS3_ISO_DKEY=REDACTED_DISC_KEY"
-)
+cd /d "%~dp0.."
+set "ROOT=%CD%"
 
 set "PERF=1"
-set "PROFILE_LOG=%~dp0build\perf_profile.log"
+set "PROFILE_LOG=%ROOT%\build\perf_profile.log"
 
 echo ========================================================
 echo  MLB 15: The Show (BCUS00236) - Profiling Mode (PERF=1)
@@ -22,7 +19,7 @@ echo  feche o jogo normalmente para gerar os dados.
 echo ========================================================
 echo.
 
-"%~dp0build\MLB15Recomp.exe" %* > "%PROFILE_LOG%" 2>&1
+"%ROOT%\build\MLB15Recomp.exe" %* > "%PROFILE_LOG%" 2>&1
 set "EXIT_CODE=%ERRORLEVEL%"
 
 echo.

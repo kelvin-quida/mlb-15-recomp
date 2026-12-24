@@ -7,7 +7,7 @@
 // Runtime contract (see ../main.cpp, ../iso_vfs.c and the D3D12 backend):
 //   argv[1]            decrypted EBOOT.ELF (absolute path)
 //   PS3_ISO_PATH       path to a .iso, read in place by iso_vfs (no extraction)
-//   PS3_ISO_DKEY       optional 32-hex disc key (otherwise the runtime default)
+//   PS3_ISO_DKEY       optional 32-hex disc key (required for encrypted Redump ISOs)
 //   PS3_VFS_ROOT       extracted dump root (the folder that contains PS3_GAME)
 //   D3D12_VSYNC=0          present without waiting for vblank
 //   PS3RECOMP_ANISO        anisotropic filtering level (0..16, runtime default 8)
@@ -404,7 +404,7 @@ static void Validate() {
         if (!g.dkey.empty())
             add(L_OK, L"Disc key loaded from the .dkey file next to the ISO.");
         else
-            add(L_WARN, L"No .dkey file found. The runtime's built-in disc key will be used.");
+            add(L_WARN, L"No .dkey file found (not needed for decrypted ISOs; encrypted Redump ISOs require <name>.dkey).");
     } else if (DirExists(g.source)) {
         g.dumpRoot = NormalizeDumpRoot(g.source);
         std::wstring game = Join(g.dumpRoot, L"PS3_GAME");
