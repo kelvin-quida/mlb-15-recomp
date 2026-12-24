@@ -80,6 +80,7 @@ enum HitId {
     ID_ELF,
     ID_ELF_AUTO,
     ID_VSYNC,
+    ID_UNLOCK_FPS,
     ID_FULLSCREEN,
     ID_RES0,  // ..ID_RES0+4
     ID_ANISO0 = ID_RES0 + 8,  // ..ID_ANISO0+4
@@ -107,6 +108,7 @@ struct State {
     std::wstring source;      // .iso file or extracted folder
     std::wstring elfOverride; // user-chosen EBOOT.ELF (empty = auto-detect)
     bool vsync = true;
+    bool unlockFps = false;
     bool fullscreen = false;
     int resIdx = 0;    // 1280x720
     int anisoIdx = 3;  // 8x, the runtime's own default
@@ -244,6 +246,7 @@ static void LoadSettings() {
     g.source = IniGet(L"source");
     g.elfOverride = IniGet(L"eboot");
     g.vsync = IniGet(L"vsync", L"1") != L"0";
+    g.unlockFps = IniGet(L"unlock_fps", L"0") == L"1";
     g.fullscreen = IniGet(L"fullscreen", L"0") == L"1";
     {
         std::wstring res = IniGet(L"resolution", L"1280x720");
@@ -262,6 +265,7 @@ static void SaveSettings() {
     IniSet(L"source", g.source);
     IniSet(L"eboot", g.elfOverride);
     IniSet(L"vsync", g.vsync ? L"1" : L"0");
+    IniSet(L"unlock_fps", g.unlockFps ? L"1" : L"0");
     IniSet(L"fullscreen", g.fullscreen ? L"1" : L"0");
     IniSet(L"resolution", std::to_wstring(kResW[g.resIdx]) + L"x" + std::to_wstring(kResH[g.resIdx]));
     IniSet(L"anisotropy", std::to_wstring(kAniso[g.anisoIdx]));
@@ -602,7 +606,8 @@ static void Launch() {
         setv(L"PS3_VFS_ROOT", Absolute(g.dumpRoot));
         delv(L"PS3_ISO_PATH");
     }
-    if (g.vsync) delv(L"D3D12_VSYNC");
+    setv(L"PS3RECOMP_GCM_FLIP_PACING", g.unlockFps ? L"unlimited" : L"adaptive");
+    if (g.vsync && !g.unlockFps) delv(L"D3D12_VSYNC");
     else setv(L"D3D12_VSYNC", L"0");
     setv(L"PS3RECOMP_ANISO", std::to_wstring(kAniso[g.anisoIdx]));
     setv(L"PS3RECOMP_RENDER_WIDTH", std::to_wstring(kResW[g.resIdx]));
@@ -916,7 +921,9 @@ static void PaintPlay(Graphics& gr, int pw, int ph) {
     Text(gr, L"MLB 15", RectF(m, kH - 140, 500, 56), 44, Color(255, 255, 255, 255), true);
     std::wstring sub = L"The Show \u2022 " + std::wstring(kTitleId) + L" \u2022 Direct3D 12 \u2022 " +
                        kResDesc[g.resIdx] + (g.fullscreen ? L" Fullscreen" : L"") + L" \u2022 VSync " +
-                       (g.vsync ? L"On" : L"Off") + L" \u2022 Anisotropic " + kAnisoLabel[g.anisoIdx];
+                       ((g.vsync && !g.unlockFps) ? L"On" : L"Off") +
+                       (g.unlockFps ? L" \u2022 Unlocked FPS" : L"") +
+                       L" \u2022 Anisotropic " + kAnisoLabel[g.anisoIdx];
     Text(gr, sub, RectF(m, kH - 80, 620, 20), 12.5f, cMuted);
 
     Level lv = g.ready ? L_OK : L_FAIL;
@@ -994,11 +1001,13 @@ static void PaintSettings(Graphics& gr) {
         Button(gr, RectF(m + 278, by, 150, 30), L"Open prepared folder", ID_OPENPREP);
     }
 
-    RectF c3(rx, top, rw, 202);
+    RectF c3(rx, top, rw, 240);
     Card(gr, c3, L"GRAPHICS");
     Text(gr, L"Direct3D 12", RectF(rx + 18, c3.Y + 12, rw - 36, 20), 12, cMuted, false, StringAlignmentFar);
     float gy = c3.Y + 40;
-    Toggle(gr, RectF(rx + 18, gy, rw - 36, 36), L"VSync", L"Off presents without waiting for the display", g.vsync, ID_VSYNC);
+    Toggle(gr, RectF(rx + 18, gy, rw - 36, 36), L"VSync", L"Off presents without waiting for the display", g.vsync && !g.unlockFps, ID_VSYNC);
+    gy += 38;
+    Toggle(gr, RectF(rx + 18, gy, rw - 36, 36), L"Unlock FPS", L"Removes the 60 FPS cap (disables VSync)", g.unlockFps, ID_UNLOCK_FPS);
     gy += 38;
     Toggle(gr, RectF(rx + 18, gy, rw - 36, 36), L"Fullscreen", L"Borderless fullscreen on the current display", g.fullscreen, ID_FULLSCREEN);
     gy += 38;
@@ -1131,7 +1140,12 @@ static void OnClick(int id) {
             Validate();
             break;
         case ID_VSYNC:
-            g.vsync = !g.vsync;
+            g.vsync = g.unlockFps || !g.vsync;
+            g.unlockFps = false;
+            SaveSettings();
+            break;
+        case ID_UNLOCK_FPS:
+            g.unlockFps = !g.unlockFps;
             SaveSettings();
             break;
         case ID_FULLSCREEN:

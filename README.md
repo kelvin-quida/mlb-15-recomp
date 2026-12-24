@@ -84,7 +84,14 @@ Instead of traditional dynamic emulation, the project uses the **[ps3recomp](htt
    python ps3recomp/tools/ppu_lifter.py input/EBOOT.ELF `
        --functions analysis/EBOOT.functions.json `
        --hle-stubs analysis/EBOOT.imports.json `
+       --resv-open-count `
        --output recompiled/
+   ```
+
+   If you have the generated SPU jobs in `spu/`, generate the additional startup overlay before building. The script checks the BCUS00236 module hash and expects `spu/jobmods_manifest.json`.
+
+   ```powershell
+   python tools/lift_start_job.py input/EBOOT.ELF
    ```
 
 4. **Configure and build with CMake + Ninja:**
@@ -103,6 +110,20 @@ Instead of traditional dynamic emulation, the project uses the **[ps3recomp](htt
    ```
 
 Cinematic depth of field is disabled by default in the base disc build (BCUS00236) to keep camera transitions sharp. Set `MLB15_DEPTH_OF_FIELD=1` before launching to restore the original blur.
+
+### Performance and profiling
+
+The default target is 60 FPS. Enable **Unlock FPS** in the launcher or pass `--unlock-fps` for uncapped gameplay with VSync disabled. On BCUS00236 v01.00 the runtime checks the frame timer constants before changing the simulation time step and keeps menu timing at 60 Hz. To disable VSync while retaining the cap, use `--vsync=off --flip-pacing=adaptive`.
+
+The D3D12 backend uses asynchronous pipeline compilation and GPU processing for supported Edge jobs. To isolate rendering issues, set `PS3RECOMP_ASYNC_PSO=0` or `D3D12_GPU_EDGE=0` individually before launch. Use `EDGE_HLE_STATS=1` to log job counts.
+
+With clang-cl, configure with `-DMLB15_PROFILE_SYMBOLS=ON` for PDB and MAP files. The optional `-DMLB15_FAST_PPU=ON` enables fast floating point and AVX2 for translated PPU code and requires a full rebuild. It can change NaN handling.
+
+```powershell
+.\tools\profile.ps1 -Game "C:\path\to\dump" -Eboot input\EBOOT.ELF -Deep -UnlockFps
+```
+
+Close the game after the capture window to generate reports under `build/profiling/`. For a frame-by-frame breakdown, run `python tools/critical_path.py <capture-directory>`.
 
 ---
 

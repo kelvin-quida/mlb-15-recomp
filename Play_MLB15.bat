@@ -22,6 +22,8 @@ echo  de dump (PS3_GAME) e o EBOOT.ELF descriptografado.
 echo ========================================================
 echo.
 
-"%~dp0build\MLB15Recomp.exe" %*
+set "GAME_EXE=%~dp0build\MLB15Recomp.exe"
+if exist "%~dp0MLB15Recomp.exe" set "GAME_EXE=%~dp0MLB15Recomp.exe"
+"%GAME_EXE%" %*
 if errorlevel 1 pause
 endlocal

@@ -21,7 +21,7 @@ Copy `MLB15Launcher.exe` next to `MLB15Recomp.exe` (it also finds `build\MLB15Re
 
 ## Settings passed to the runtime
 
-Only options the runtime actually reads are exposed: VSync (`D3D12_VSYNC=0`), internal & window resolution (`PS3RECOMP_RENDER_WIDTH`, `PS3_WINDOW_WIDTH`, `PS3_WINDOW_HEIGHT`), borderless fullscreen (`PS3_FULLSCREEN=1`), anisotropic filtering (`PS3RECOMP_ANISO`). Renderer is Direct3D 12 only.
+Only options the runtime actually reads are exposed: VSync (`D3D12_VSYNC=0`), Unlock FPS (`PS3RECOMP_GCM_FLIP_PACING=unlimited`, disables VSync), internal & window resolution (`PS3RECOMP_RENDER_WIDTH`, `PS3_WINDOW_WIDTH`, `PS3_WINDOW_HEIGHT`), borderless fullscreen (`PS3_FULLSCREEN=1`), anisotropic filtering (`PS3RECOMP_ANISO`). Renderer is Direct3D 12 only.
 
 Launcher settings live in `%APPDATA%\MLB15Launcher\launcher.ini`; the last game's console output is in `%APPDATA%\MLB15Launcher\last_run.log`.
 

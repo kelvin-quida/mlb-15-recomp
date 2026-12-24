@@ -6,10 +6,11 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 add_library(edge_hle STATIC
+    cpu_backend.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../../src/spu/edge_hle.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../../src/spu/edge_hle.h
 )
-target_include_directories(edge_hle PUBLIC
+target_include_directories(edge_hle PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../../ps3recomp/libs/video" PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/../../src/spu
 )
 

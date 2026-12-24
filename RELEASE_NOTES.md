@@ -1,3 +1,29 @@
+# MLB 15 Recomp 0.8.0
+
+## Play matches above 60 FPS (with menus kept at 60 FPS)
+
+You can now unlock the frame rate during gameplay using the new **Unlock FPS** toggle in `MLB15Launcher.exe` (or by passing `--unlock-fps`), while menus, fades, and loading screens remain capped at 60 FPS for stability. Simulation timing now runs on an 8192 Hz delta-time grid so gameplay speed stays consistent above 60 FPS. If you prefer VSync off while keeping the 60 FPS cap, use `--vsync=off --flip-pacing=adaptive` (or turn off VSync in the launcher without enabling **Unlock FPS**).
+
+## Smoother gameplay with far fewer shader stutters
+
+Graphics pipelines and shaders now compile asynchronously on background threads, and the shader and pipeline caches save to disk in the background instead of pausing the game. This greatly reduces sudden hitches when loading new stadiums, players, or camera angles.
+
+## Faster 3D geometry and more responsive controllers
+
+Supported 3D geometry jobs (Edge HLE) can now run on the GPU via Direct3D 12 compute shaders alongside faster AVX2 CPU paths, with ordered triangle output so blended details like stadium palm trees render cleanly. SDL3 controller polling and rumble now run on a dedicated background thread so gamepad checks do not stall frames.
+
+## Fixed mid-game freezes and corrupted graphics
+
+Fixed a synchronization race between SPU/Edge geometry command updates and the graphics command queue (RSX FIFO), along with a command-patch size bug that could truncate an RSX method header. Together, these prevented cases where the renderer could read half-written command slots and either freeze the game or corrupt 3D geometry.
+
+## Windows download
+
+Download **MLB15Recomp-0.8.0-win64.zip** from the release assets. It includes the Windows x64 game executable, the standalone launcher, `Play_MLB15.bat`, and the launcher manifest.
+
+Runtime: `ps3recomp @ 2e5c9167`.
+
+---
+
 # MLB 15 Recomp 0.7.3
 
 ## Much faster loading times from PS3 ISO images

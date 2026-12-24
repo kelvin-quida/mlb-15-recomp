@@ -2,6 +2,7 @@
 #include "edge_hle.h"
 #include "spu_dma.h"
 #include "spu_coherency.h"
+#include "spu_coh_bitmap.h"
 
 #include <atomic>
 #include <chrono>
@@ -88,12 +89,17 @@ inline const RuntimeConfig& get_config() noexcept {
 
 struct Telemetry {
     std::atomic<uint64_t> ok{0};
+    std::atomic<uint64_t> gpu_ok{0};
+    std::atomic<uint64_t> gpu_skin{0};
+    std::atomic<uint64_t> gpu_bs{0};
+    std::atomic<uint64_t> gpu_culled{0};
     std::atomic<uint64_t> occ{0};
     std::atomic<uint64_t> alloc_fail{0};
     std::atomic<uint64_t> fb_unsup{0};
     std::atomic<uint64_t> fb_err{0};
     std::atomic<uint64_t> total_ns{0};
     std::atomic<uint64_t> top_fb_mask{0};
+    std::atomic<uint64_t> top_cpu_mask{0};
     std::atomic<int64_t> next_report_ns{0};
     std::atomic<uint32_t> err_logs{0};
     std::once_flag banner_once;
@@ -126,6 +132,10 @@ void maybe_report_stats(bool force_time_check) noexcept {
     }
 
     const uint64_t ok = g_stats.ok.load(std::memory_order_relaxed);
+    const uint64_t gok = g_stats.gpu_ok.load(std::memory_order_relaxed);
+    const uint64_t gskin = g_stats.gpu_skin.load(std::memory_order_relaxed);
+    const uint64_t gbs = g_stats.gpu_bs.load(std::memory_order_relaxed);
+    const uint64_t gcul = g_stats.gpu_culled.load(std::memory_order_relaxed);
     const uint64_t occ = g_stats.occ.load(std::memory_order_relaxed);
     const uint64_t af = g_stats.alloc_fail.load(std::memory_order_relaxed);
     const uint64_t fu = g_stats.fb_unsup.load(std::memory_order_relaxed);
@@ -134,16 +144,72 @@ void maybe_report_stats(bool force_time_check) noexcept {
     const uint64_t handled = ok + occ + af;
     const double avg_us = handled ? (static_cast<double>(ns) / static_cast<double>(handled) / 1000.0) : 0.0;
     const uint64_t top_mask = g_stats.top_fb_mask.load(std::memory_order_relaxed);
+    const uint64_t top_cpu_mask = g_stats.top_cpu_mask.load(std::memory_order_relaxed);
 
     std::fprintf(stderr,
-                 "[edge-hle] ok=%llu occ=%llu alloc_fail=%llu fb_unsup=%llu fb_err=%llu avg_us=%.2f top_fb_mask=0x%012llX\n",
+                 "[edge-hle] ok=%llu (gpu=%llu skin=%llu bs=%llu cull=%llu) occ=%llu alloc_fail=%llu fb_unsup=%llu fb_err=%llu avg_us=%.2f top_fb_mask=0x%012llX top_cpu_mask=0x%012llX\n",
                  static_cast<unsigned long long>(ok),
+                 static_cast<unsigned long long>(gok),
+                 static_cast<unsigned long long>(gskin),
+                 static_cast<unsigned long long>(gbs),
+                 static_cast<unsigned long long>(gcul),
                  static_cast<unsigned long long>(occ),
                  static_cast<unsigned long long>(af),
                  static_cast<unsigned long long>(fu),
                  static_cast<unsigned long long>(fe),
                  avg_us,
-                 static_cast<unsigned long long>(top_mask));
+                 static_cast<unsigned long long>(top_mask),
+                 static_cast<unsigned long long>(top_cpu_mask));
+    EdgeAabbDiag ad{};
+    edge_hle_get_aabb_diag(&ad);
+    std::fprintf(stderr,
+                 "[edge-aabb] cul(t0=%llu w=%llu z=%llu xy=%llu) keep(in=%llu strad=%llu no_cull=%llu no_pos=%llu op9_ok=%llu op9_skip=%llu bad_q=%llu)\n",
+                 static_cast<unsigned long long>(ad.cul_tris0),
+                 static_cast<unsigned long long>(ad.cul_w),
+                 static_cast<unsigned long long>(ad.cul_z),
+                 static_cast<unsigned long long>(ad.cul_xy),
+                 static_cast<unsigned long long>(ad.inside),
+                 static_cast<unsigned long long>(ad.straddle_w),
+                 static_cast<unsigned long long>(ad.no_cull),
+                 static_cast<unsigned long long>(ad.no_pos),
+                 static_cast<unsigned long long>(ad.op9_ok),
+                 static_cast<unsigned long long>(ad.op9_skip),
+                 static_cast<unsigned long long>(ad.bad_q));
+}
+
+inline bool spu_coh_range_has_reserved(uint32_t a0, uint32_t a1) noexcept {
+    const unsigned char* bits = g_spu_coh_bits;
+    if (!bits) {
+        return false;
+    }
+    const uint32_t l0 = a0 >> SPU_COH_LINE_SHIFT;
+    const uint32_t l1 = a1 >> SPU_COH_LINE_SHIFT;
+    const uint32_t b0 = l0 >> 3;
+    const uint32_t b1 = l1 >> 3;
+    const uint8_t head_mask = static_cast<uint8_t>(0xFFu << (l0 & 7u));
+    const uint8_t tail_mask = static_cast<uint8_t>(0xFFu >> (7u - (l1 & 7u)));
+    if (b0 == b1) {
+        return (bits[b0] & static_cast<uint8_t>(head_mask & tail_mask)) != 0u;
+    }
+    if ((bits[b0] & head_mask) != 0u) {
+        return true;
+    }
+    uint32_t i = b0 + 1u;
+    while (i + 8u <= b1) {
+        uint64_t w;
+        std::memcpy(&w, bits + i, 8u);
+        if (w != 0ULL) {
+            return true;
+        }
+        i += 8u;
+    }
+    while (i < b1) {
+        if (bits[i] != 0u) {
+            return true;
+        }
+        ++i;
+    }
+    return (bits[b1] & tail_mask) != 0u;
 }
 
 bool write_ea_coherent(spu_context* ctx, uint32_t ea, const void* src, uint32_t size) noexcept {
@@ -157,17 +223,7 @@ bool write_ea_coherent(spu_context* ctx, uint32_t ea, const void* src, uint32_t 
     const uint32_t a0 = ea & ~127u;
     const uint32_t a1 = (ea + size - 1u) & ~127u;
 
-    bool span_reserved = false;
-    for (uint32_t a = a0;; a += 128u) {
-        if (spu_coh_is_reserved(a)) {
-            span_reserved = true;
-            break;
-        }
-        if (a == a1) {
-            break;
-        }
-    }
-
+    const bool span_reserved = spu_coh_range_has_reserved(a0, a1);
     if (span_reserved) {
         spu_lockline_lock();
         std::memcpy(vm_base + ea, src, size);
@@ -182,15 +238,79 @@ bool write_ea_coherent(spu_context* ctx, uint32_t ea, const void* src, uint32_t 
         spu_lockline_unlock();
     } else {
         std::memcpy(vm_base + ea, src, size);
+        if (spu_coh_range_has_reserved(a0, a1)) {
+            spu_lockline_lock();
+            for (uint32_t a = a0;; a += 128u) {
+                if (spu_coh_is_reserved(a)) {
+                    spu_coh_notify_write_except(a, ctx);
+                }
+                if (a == a1) {
+                    break;
+                }
+            }
+            spu_lockline_unlock();
+        }
+    }
+
+    if (g_spu_put_hook) {
+        g_spu_put_hook(ea, size);
+    }
+    return true;
+}
+
+bool write_rsx_patch_coherent(spu_context* ctx, uint32_t ea, const void* src, uint32_t size) noexcept {
+    if (size == 0u) {
+        return true;
+    }
+    if (!mfc_ea_range_committed(ea, size)) {
+        return false;
+    }
+
+    auto store_patch = [&]() noexcept {
+        const auto* bytes = static_cast<const uint8_t*>(src);
+        if (size > 4u && (ea & 3u) == 0u) {
+            std::memcpy(vm_base + ea + 4u, bytes + 4u, size - 4u);
+            uint32_t word0_le;
+            std::memcpy(&word0_le, bytes, 4u);
+            __atomic_store_n(reinterpret_cast<uint32_t*>(vm_base + ea), word0_le, __ATOMIC_RELEASE);
+        } else if (size == 4u && (ea & 3u) == 0u) {
+            uint32_t word0_le;
+            std::memcpy(&word0_le, bytes, 4u);
+            __atomic_store_n(reinterpret_cast<uint32_t*>(vm_base + ea), word0_le, __ATOMIC_RELEASE);
+        } else {
+            std::memcpy(vm_base + ea, bytes, size);
+        }
+    };
+
+    const uint32_t a0 = ea & ~127u;
+    const uint32_t a1 = (ea + size - 1u) & ~127u;
+
+    const bool span_reserved = spu_coh_range_has_reserved(a0, a1);
+    if (span_reserved) {
+        spu_lockline_lock();
+        store_patch();
         for (uint32_t a = a0;; a += 128u) {
             if (spu_coh_is_reserved(a)) {
-                spu_lockline_lock();
                 spu_coh_notify_write_except(a, ctx);
-                spu_lockline_unlock();
             }
             if (a == a1) {
                 break;
             }
+        }
+        spu_lockline_unlock();
+    } else {
+        store_patch();
+        if (spu_coh_range_has_reserved(a0, a1)) {
+            spu_lockline_lock();
+            for (uint32_t a = a0;; a += 128u) {
+                if (spu_coh_is_reserved(a)) {
+                    spu_coh_notify_write_except(a, ctx);
+                }
+                if (a == a1) {
+                    break;
+                }
+            }
+            spu_lockline_unlock();
         }
     }
 
@@ -355,7 +475,7 @@ bool host_write_rsx_patch(void* user, uint32_t ea, const void* src, uint32_t siz
             return false;
         }
     }
-    return write_ea_coherent(host->ctx, ea, src, size);
+    return write_rsx_patch_coherent(host->ctx, ea, src, size);
 }
 
 void host_on_input_consumed(void* user) noexcept {
@@ -469,6 +589,7 @@ extern "C" int edge_hle_runtime_try_vm(spu_context* ctx) {
     job.input_buf = ctx->ls + input_base_lsa;
     job.input_size = input_size;
     job.spu_id = spu_id;
+    job.pre_scanned_mask = mask;
 
     RuntimeHostState host{};
     host.ctx = ctx;
@@ -496,6 +617,14 @@ extern "C" int edge_hle_runtime_try_vm(spu_context* ctx) {
         }
         if (res.status == EDGE_HLE_OK) {
             g_stats.ok.fetch_add(1, std::memory_order_relaxed);
+            if (res.gpu_offloaded) {
+                g_stats.gpu_ok.fetch_add(1, std::memory_order_relaxed);
+                if (res.gpu_skinned) g_stats.gpu_skin.fetch_add(1, std::memory_order_relaxed);
+                if (res.gpu_blended) g_stats.gpu_bs.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                g_stats.top_cpu_mask.store(res.op_mask, std::memory_order_relaxed);
+            }
+            if (res.gpu_culled) g_stats.gpu_culled.fetch_add(1, std::memory_order_relaxed);
         } else if (res.status == EDGE_HLE_OCCLUDED) {
             g_stats.occ.fetch_add(1, std::memory_order_relaxed);
         } else {

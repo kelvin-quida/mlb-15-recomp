@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 project(MLB15Recomp
-    VERSION 0.7.3
+    VERSION 0.8.0
     LANGUAGES C CXX
     DESCRIPTION "MLB 15: The Show (BCUS00236) PC Port (ps3recomp)"
 )
@@ -317,6 +317,24 @@ if(MSVC)
 else()
     set_source_files_properties(${RECOMP_SOURCES} PROPERTIES
         COMPILE_OPTIONS "-w;-ffp-contract=off")
+endif()
+
+option(MLB15_FAST_PPU "Optimize translated PPU code with fast FP, AVX2 and FMA" OFF)
+option(MLB15_PROFILE_SYMBOLS "Generate PDB and linker map for profiling" OFF)
+if(MSVC)
+    set(MLB15_HOST_SOURCES main.cpp stubs.cpp iso_vfs.c port_extension.cpp
+        ${PS3RECOMP_SCAFFOLD} ${HLE_NID_TABLE})
+    set_property(SOURCE ${MLB15_HOST_SOURCES} APPEND PROPERTY COMPILE_OPTIONS /O2)
+    if(MLB15_FAST_PPU)
+        set_property(SOURCE ${RECOMP_SOURCES} APPEND PROPERTY COMPILE_DEFINITIONS PPU_FAST_FP)
+        set_property(SOURCE ${RECOMP_SOURCES} APPEND PROPERTY COMPILE_OPTIONS /O2 /arch:AVX2)
+    endif()
+    if(MLB15_PROFILE_SYMBOLS)
+        set_property(SOURCE ${MLB15_HOST_SOURCES} ${SPU_SOURCES} ${EDGE_HLE_SOURCES}
+            APPEND PROPERTY COMPILE_OPTIONS /Z7)
+        target_compile_options(ps3recomp_runtime PRIVATE /Z7)
+        target_link_options(${PROJECT_NAME} PRIVATE /DEBUG /MAP:MLB15Recomp.map)
+    endif()
 endif()
 
 # ---------------------------------------------------------------------------
