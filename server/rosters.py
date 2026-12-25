@@ -132,6 +132,7 @@ def load_roster_players(zip_path):
     seen_ids = set()
     for i in range(prof_cnt):
         b = prof_start + i * _PLR_PROF_STRIDE
+        u0 = struct.unpack_from(">I", players, b)[0]
         up4 = struct.unpack_from(">I", players, b + 16)[0]
         sp = struct.unpack_from(">i", players, b + 24)[0]
         first = players[b + 36:b + 52].split(b"\x00", 1)[0].decode("latin1").strip()
@@ -157,16 +158,22 @@ def load_roster_players(zip_path):
         role = _ROLE_NAMES.get(role_code, "RP") if is_pitcher else ""
         pos = _POS_NAMES[pos_code]
         jersey = ((up4 >> 25) & 0x7F) or 1
+        bats = {0: "R", 1: "L", 2: "S"}.get((u0 >> 7) & 3, "R")
         throws = "L" if (up4 & 1) else "R"
         team_id = team_map.get(i + 1, 30)
         actionshot_handle = f"{_clean_actionshot_part(last)}_{_clean_actionshot_part(first)}"
 
         ab = att_start + i * _PLR_ATT_STRIDE
         ovr = max(40, min(99, int(players[ab + 3])))
-        con_r = max(25, min(99, int(players[ab + 4])))
-        con_l = max(25, min(99, int(players[ab + 5])))
-        pow_r = max(25, min(99, int(players[ab + 6])))
-        pow_l = max(25, min(99, int(players[ab + 7])))
+        con_l = max(1, min(99, int(players[ab + 4])))
+        con_r = max(1, min(99, int(players[ab + 5])))
+        pow_l = max(1, min(99, int(players[ab + 6])))
+        pow_r = max(1, min(99, int(players[ab + 7])))
+        speed = max(1, min(99, int(players[ab + 15])))
+        arm_str = max(1, min(99, int(players[ab + 18])))
+        arm_acc = max(1, min(99, int(players[ab + 19])))
+        fielding = max(1, min(99, int(players[ab + 20])))
+        reaction = max(1, min(99, int(players[ab + 21])))
         rarity = _rarity_from_ovr(ovr)
 
         out.append({
@@ -192,12 +199,17 @@ def load_roster_players(zip_path):
             "has_actionshot": True,
             "i_am_legend": (team_id in (32, 33)),
             "jersey_number": jersey,
-            "bats": throws,
+            "bats": bats,
             "throws": throws,
             "contact_right": con_r,
             "contact_left": con_l,
             "power_right": pow_r,
             "power_left": pow_l,
+            "speed": speed,
+            "arm_strength": arm_str,
+            "arm_accuracy": arm_acc,
+            "fielding_ability": fielding,
+            "reaction_time": reaction,
             "sell_price": max(25, 100 * max(1, rarity)),
         })
     return out

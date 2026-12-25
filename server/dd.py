@@ -55,6 +55,8 @@ _RELIEF_SLOT_MAP = (
     (2, 0),  # idx 6 -> CP
 )
 
+_RELIEF_DISPLAY_ORDERS = ("LRP", "MRP", "MRP", "MRP", "SU", "SU", "CP")
+
 AUDIO_TEAM_NAMES = (
     "Legends", "Aces", "Blaze", "Comets", "Dragons",
     "Eagles", "Falcons", "Giants", "Hawks", "Knights",
@@ -281,8 +283,11 @@ def _card_from_roster_player(src):
     if "contact_right" in src:
         card["contact_right"] = int(src["contact_right"])
         card["contact_left"] = int(src.get("contact_left", card["contact_left"]))
-        card["power_right"] = int(src.get("power_right", card["power_right"]))
+        card["power_right"] = int(src["power_right"])
         card["power_left"] = int(src.get("power_left", card["power_left"]))
+    for field in ("speed", "fielding_ability", "arm_strength", "arm_accuracy", "reaction_time"):
+        if field in src:
+            card[field] = int(src[field])
     return card
 
 
@@ -655,20 +660,30 @@ class LocalProfile:
                 self.data["squad"] = new_squad
                 changed = True
 
-        # Step C: Refresh team_id / mlb_team_id / actionshot metadata on all matching MLBPA cards
+        # Step C: Refresh team_id / actionshot / handedness / attribute metadata on all matching MLBPA cards
         for card in inv.values():
             rid = int(card.get("roster_player_id", card.get("id", 0)) or 0)
             src = by_rid.get(rid)
             if not src:
                 continue
-            for field, val in (
+            updates = [
                 ("team_id", int(src.get("team_id", 0))),
                 ("mlb_team_id", int(src.get("mlb_team_id", src.get("team_id", 0)))),
                 ("original_team_id", int(src.get("original_team_id", src.get("team_id", 0)))),
                 ("actionshot_handle", str(src.get("actionshot_handle", ""))),
                 ("has_actionshot", bool(src.get("has_actionshot", False))),
                 ("i_am_legend", bool(src.get("i_am_legend", False))),
+            ]
+            for field in ("bats", "throws"):
+                if field in src:
+                    updates.append((field, str(src[field])))
+            for field in (
+                "contact_left", "contact_right", "power_left", "power_right",
+                "speed", "fielding_ability", "arm_strength", "arm_accuracy", "reaction_time",
             ):
+                if field in src:
+                    updates.append((field, int(src[field])))
+            for field, val in updates:
                 if card.get(field) != val:
                     card[field] = val
                     changed = True
@@ -1118,6 +1133,77 @@ def _player_xml(card, tag="arena_player", extra=None):
     return elem(tag, attrs)
 
 
+def _card_ui_attrs(card):
+    team_id = int(card.get("mlb_team_id", card.get("team_id", 0)))
+    return {
+        "bat_hand": str(card.get("bats", "R") or "R").strip().upper()[:1] or "R",
+        "throw_hand": str(card.get("throws", "R") or "R").strip().upper()[:1] or "R",
+        "team": team_id,
+        # Card template has 31-page widgets (indices 0..29 MLB teams, 30=Free Agent/neutral); -1 wraps to uint8 255.
+        "mlb_team_color": team_id if 0 <= team_id < 30 else 30,
+        # Card template has 6-page rarity widgets (indices 0..5).
+        "rarity_id": max(0, min(5, int(card.get("rarity_id", 1)))),
+    }
+
+
+def _clamp_stat(val):
+    return max(0, min(99, int(round(val))))
+
+
+def compute_squad_stats(profile):
+    """Compute squad attributes (con, pwr, spd, def, pit, ovr) from active squad cards."""
+    inv = profile.data.get("inventory", {})
+    squad = profile.data.get("squad", {})
+
+    hitter_weighted = []
+    for group_name, weight in (("lineup", 2), ("bench", 1)):
+        for cid in squad.get(group_name, []):
+            card = inv.get(str(cid))
+            if card:
+                hitter_weighted.append((card, weight))
+
+    pitcher_cards = []
+    for group_name in ("starters", "relief"):
+        for cid in squad.get(group_name, []):
+            card = inv.get(str(cid))
+            if card:
+                pitcher_cards.append(card)
+
+    if hitter_weighted:
+        total_w = sum(w for _, w in hitter_weighted)
+        con = sum(((float(c.get("contact_left", 0)) + float(c.get("contact_right", 0))) / 2.0) * w for c, w in hitter_weighted) / total_w
+        pwr = sum(((float(c.get("power_left", 0)) + float(c.get("power_right", 0))) / 2.0) * w for c, w in hitter_weighted) / total_w
+        spd = sum(float(c.get("speed", 0)) * w for c, w in hitter_weighted) / total_w
+        defn = sum(
+            (
+                (
+                    float(c.get("fielding_ability", 0))
+                    + float(c.get("arm_strength", 0))
+                    + float(c.get("arm_accuracy", 0))
+                    + float(c.get("reaction_time", 0))
+                )
+                / 4.0
+            )
+            * w
+            for c, w in hitter_weighted
+        ) / total_w
+    else:
+        con = pwr = spd = defn = 0.0
+
+    pit = (sum(float(c.get("ovr", 0)) for c in pitcher_cards) / len(pitcher_cards)) if pitcher_cards else 0.0
+    all_cards = [c for c, _ in hitter_weighted] + pitcher_cards
+    ovr = (sum(float(c.get("ovr", 0)) for c in all_cards) / len(all_cards)) if all_cards else 0.0
+
+    return {
+        "con": _clamp_stat(con),
+        "pwr": _clamp_stat(pwr),
+        "spd": _clamp_stat(spd),
+        "def": _clamp_stat(defn),
+        "pit": _clamp_stat(pit),
+        "ovr": _clamp_stat(ovr),
+    }
+
+
 def _is_pitcher_card(card):
     return bool(card.get("is_pitcher")) or str(card.get("position", "")).strip().upper() in ("P", "SP", "RP", "CP")
 
@@ -1221,6 +1307,13 @@ def squad_lineup_xml(profile):
                 continue
             pos_val = _lineup_slot_pos_value(group_name, card, used_lineup_pos)
             rpid = int(card.get("roster_player_id", cid))
+            ui_attrs = _card_ui_attrs(card)
+            display_order = (
+                _RELIEF_DISPLAY_ORDERS[idx]
+                if group_name == "relief" and idx < len(_RELIEF_DISPLAY_ORDERS)
+                else str(idx + 1)
+            )
+            hand_col = ui_attrs["throw_hand"] if group_name in ("starters", "relief") else ui_attrs["bat_hand"]
             items_xml.append(_player_xml(card, "position", {
                 "slot": idx,
                 "is_active": 1,
@@ -1229,12 +1322,18 @@ def squad_lineup_xml(profile):
                 "pos_value": pos_val,
                 "in_squad": "true",
                 "display_position": card.get("display_position", card.get("role") or card.get("position", "1B")),
+                "display_order": display_order,
+                "bat_hand": hand_col,
+                "throw_hand": ui_attrs["throw_hand"],
+                "team": ui_attrs["team"],
+                "mlb_team_color": ui_attrs["mlb_team_color"],
                 "rank": int(card.get("rank", card.get("ovr", 75))),
                 "all_positions": _card_all_positions_str(card),
                 "mlb_team_id": int(card.get("mlb_team_id", card.get("team_id", 0))),
                 "original_team_id": int(card.get("original_team_id", card.get("team_id", 0))),
             }))
         group_chunks.append(elem(group_name, {"count": len(items_xml)}, "".join(items_xml)))
+    group_chunks.append(elem("stats", compute_squad_stats(profile)))
     return elem("arena_lineups", {"id": profile.player_id, "name": "Squad 1"}, "".join(group_chunks))
 
 
@@ -1448,7 +1547,9 @@ def inventory_xml(profile):
     rows = []
     for cid in sorted(inv.keys(), key=lambda x: int(x)):
         card = inv[cid]
-        rows.append(_player_xml(card, "item", {"type_id": 0, "quantity": int(card.get("quantity", 1))}))
+        extra = {"type_id": 0, "quantity": int(card.get("quantity", 1))}
+        extra.update(_card_ui_attrs(card))
+        rows.append(_player_xml(card, "item", extra))
     owned_items = profile.data.get("items", {})
     for iid in sorted(owned_items.keys(), key=lambda x: int(x)):
         it = owned_items[iid]
@@ -1487,9 +1588,13 @@ def squad_inventory_xml(profile, params=None):
         or ""
     )
     flt = str(raw_filter).strip().upper()
-    if flt != "ALL" and flt not in SQUAD_POS_FILTER_INDEX:
-        flt = SQUAD_POS_FILTERS[0]
-    tab_idx = SQUAD_POS_FILTER_INDEX.get(flt, 0)
+    if flt == "DD":
+        tab_idx = 0
+    else:
+        if flt != "ALL" and flt not in SQUAD_POS_FILTER_INDEX:
+            flt = SQUAD_POS_FILTERS[0]
+        # dd_MySquad has 12 tabs: 0=star/DD, 1=SP .. 11=RF
+        tab_idx = SQUAD_POS_FILTER_INDEX.get(flt, 0) + 1
 
     inv = profile.data.get("inventory", {})
     squad_ids = _in_squad_ids(profile)
@@ -1508,7 +1613,7 @@ def squad_inventory_xml(profile, params=None):
     rows = []
     for cid, card in matched:
         rpid = int(card.get("roster_player_id", cid))
-        rows.append(_player_xml(card, "arena_card", {
+        extra = {
             "in_squad": _bool_str(int(cid) in squad_ids),
             "display_position": card.get("display_position", card.get("role") or card.get("position", "1B")),
             "rank": int(card.get("rank", card.get("ovr", 75))),
@@ -1517,7 +1622,9 @@ def squad_inventory_xml(profile, params=None):
             "all_positions": _card_all_positions_str(card),
             "roster_id": int(cid),
             "roster_player_id": rpid,
-        }))
+        }
+        extra.update(_card_ui_attrs(card))
+        rows.append(_player_xml(card, "arena_card", extra))
     return (
         elem("arena_cards", {"count": len(rows)}, "".join(rows))
         + elem("current_tab", {"current_tab": tab_idx})
@@ -1618,6 +1725,7 @@ def handle_dd_route(route, profile, params, files, catalog_items=None, roster_pl
     if route == "arena_home.panels":
         return (
             team_xml(profile)
+            + elem("squad_stats", compute_squad_stats(profile))
             + elem("roster", {"count": len(profile.data.get("inventory", {}))})
             + elem("panels", {"count": 0, "has_team": 1 if profile.has_team() else 0})
         )
@@ -1667,6 +1775,7 @@ def handle_dd_route(route, profile, params, files, catalog_items=None, roster_pl
                 "in_squad": "false",
                 "display_position": c.get("display_position", c.get("role") or c.get("position", "1B")),
                 "rank": int(c.get("rank", c.get("ovr", 75))),
+                **_card_ui_attrs(c),
             })
             for c in candidates
         )
@@ -1727,7 +1836,10 @@ def handle_dd_route(route, profile, params, files, catalog_items=None, roster_pl
     if route == "inventory.open_pack":
         pid = bounded_int(params.get("item_id", params.get("pack_id", params.get("id", 0))), 0) or None
         pulled = profile.open_pack(pid, catalog_items=catalog_items, roster_players=roster_players)
-        cards_xml = "".join(_player_xml(c, "item") for c in pulled)
+        cards_xml = "".join(
+            _player_xml(c, "item", _card_ui_attrs(c) if int(c.get("type_id", 0)) == 0 else None)
+            for c in pulled
+        )
         return elem("items", {"count": len(pulled)}, cards_xml)
 
     if route == "inventory.check_for_rewards":

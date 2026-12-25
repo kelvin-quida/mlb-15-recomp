@@ -314,7 +314,7 @@ class ProfileAndRouteTests(unittest.TestCase):
             df = sq_inv_resp.find("./dynamic_filters")
             self.assertIsNotNone(ct)
             self.assertIsNotNone(df)
-            self.assertEqual(ct.attrib["current_tab"], "0")
+            self.assertEqual(ct.attrib["current_tab"], "1")
             self.assertEqual(df.attrib["dynamic_pos_filter"], "SP,RP,CP,C,1B,2B,3B,SS,LF,CF,RF")
             self.assertEqual(df.attrib["dynamic_pos_filter_default"], "SP")
             arena_cards = sq_inv_resp.findall("./arena_cards/arena_card")
@@ -521,26 +521,63 @@ class ProfileAndRouteTests(unittest.TestCase):
                 "ovr": 95, "rank": 95, "rarity_id": 4, "team_id": 2, "mlb_team_id": 2,
                 "original_team_id": 2, "bats": "L", "throws": "L", "quantity": 1,
             }
+            prof.data["inventory"]["9103"] = {
+                "id": 9103, "item_id": 9103, "type_id": 0, "roster_player_id": 9103,
+                "name": "Free Agent SP", "first_name": "Free", "last_name": "Agent",
+                "position": "P", "display_position": "SP", "role": "SP", "is_pitcher": 1,
+                "ovr": 70, "rank": 70, "rarity_id": 9, "team_id": 30, "mlb_team_id": 30,
+                "original_team_id": 30, "bats": "R", "throws": "R", "quantity": 1,
+            }
+            prof.data["inventory"]["9104"] = {
+                "id": 9104, "item_id": 9104, "type_id": 0, "roster_player_id": 9104,
+                "name": "Legend SP", "first_name": "Legend", "last_name": "Player",
+                "position": "P", "display_position": "SP", "role": "SP", "is_pitcher": 1,
+                "ovr": 88, "rank": 88, "rarity_id": -2, "team_id": 32, "mlb_team_id": 32,
+                "original_team_id": 32, "bats": "L", "throws": "R", "quantity": 1,
+            }
             prof.save()
             router = Router(prof, RosterStore(), 10215)
+
+            # Default (no filter_pos_name) highlights SP tab (index 1, after star/DD at 0)
+            def_resp = parse_xml(
+                router.dispatch("arena_squad.view_inventory", {}, {})[0]
+            ).find("./response")
+            self.assertEqual(def_resp.find("./current_tab").attrib["current_tab"], "1")
 
             # All 11 filter_pos_name tabs
             for idx, tab in enumerate(expected_tabs):
                 resp = parse_xml(
                     router.dispatch("arena_squad.view_inventory", {"filter_pos_name": tab}, {})[0]
                 ).find("./response")
-                self.assertEqual(resp.find("./current_tab").attrib["current_tab"], str(idx))
+                self.assertEqual(resp.find("./current_tab").attrib["current_tab"], str(idx + 1))
                 self.assertEqual(
                     resp.find("./dynamic_filters").attrib["dynamic_pos_filter"],
                     ",".join(expected_tabs),
                 )
                 cards = resp.findall("./arena_cards/arena_card")
                 self.assertGreater(len(cards), 0, f"expected cards for tab {tab}")
+                for c in cards:
+                    self.assertIn(c.attrib["bat_hand"], ("R", "L", "S"))
+                    self.assertIn(c.attrib["throw_hand"], ("R", "L"))
+                    tc = int(c.attrib["mlb_team_color"])
+                    self.assertGreaterEqual(tc, 0)
+                    self.assertLessEqual(tc, 30)
+                    rid = int(c.attrib["rarity_id"])
+                    self.assertGreaterEqual(rid, 0)
+                    self.assertLessEqual(rid, 5)
                 ovrs = [int(c.attrib["ovr"]) for c in cards]
                 self.assertEqual(ovrs, sorted(ovrs, reverse=True))
                 if tab == "SP":
+                    by_card_id = {c.attrib["id"]: c.attrib for c in cards}
                     self.assertEqual(cards[0].attrib["id"], "9102")
                     self.assertEqual(cards[0].attrib["all_positions"], "0")
+                    self.assertEqual(cards[0].attrib["bat_hand"], "L")
+                    self.assertEqual(cards[0].attrib["throw_hand"], "L")
+                    self.assertEqual(cards[0].attrib["mlb_team_color"], "2")
+                    self.assertEqual(by_card_id["9103"]["mlb_team_color"], "30")
+                    self.assertEqual(by_card_id["9103"]["rarity_id"], "5")
+                    self.assertEqual(by_card_id["9104"]["mlb_team_color"], "30")
+                    self.assertEqual(by_card_id["9104"]["rarity_id"], "0")
                 elif tab == "CF":
                     self.assertEqual(cards[0].attrib["id"], "9101")
                     self.assertEqual(cards[0].attrib["all_positions"], "7")
@@ -550,6 +587,34 @@ class ProfileAndRouteTests(unittest.TestCase):
                 elif tab == "LF":
                     # Legacy OF card (1013) should appear under LF via all_positions
                     self.assertIn("1013", [c.attrib["id"] for c in cards])
+
+            # view_lineup returns <stats> and position display_order/bat_hand/team
+            vl_resp = parse_xml(
+                router.dispatch("arena_squad.view_lineup", {}, {})[0]
+            ).find("./response")
+            vl_stats = vl_resp.find("./arena_lineups/stats")
+            self.assertIsNotNone(vl_stats)
+            for stat_key in ("con", "pwr", "spd", "def", "pit", "ovr"):
+                self.assertGreater(int(vl_stats.attrib[stat_key]), 0)
+            for grp, expected_orders in (
+                ("lineup", [str(i + 1) for i in range(9)]),
+                ("bench", [str(i + 1) for i in range(5)]),
+                ("starters", [str(i + 1) for i in range(5)]),
+                ("relief", ["LRP", "MRP", "MRP", "MRP", "SU", "SU", "CP"]),
+            ):
+                pos_nodes = vl_resp.findall(f"./arena_lineups/{grp}/position")
+                self.assertEqual([n.attrib["display_order"] for n in pos_nodes], expected_orders)
+                for n in pos_nodes:
+                    self.assertIn(n.attrib["bat_hand"], ("R", "L", "S"))
+                    self.assertIn("team", n.attrib)
+
+            # arena_home.panels returns matching <squad_stats>
+            hp_resp = parse_xml(
+                router.dispatch("arena_home.panels", {}, {})[0]
+            ).find("./response")
+            hp_stats = hp_resp.find("./squad_stats")
+            self.assertIsNotNone(hp_stats)
+            self.assertEqual(hp_stats.attrib, vl_stats.attrib)
 
             # Assign via roster_id -> persists cleanly without duplicates
             old_cf = prof.data["squad"]["lineup"][6]
@@ -995,6 +1060,26 @@ class DiscExtractorTests(unittest.TestCase):
             self.assertEqual(win_idx, 9)
             inv_qty2 = int(prof.data["inventory"].get("14001", {}).get("quantity", 0)) + int(prof.data["inventory"].get("14002", {}).get("quantity", 0))
             self.assertEqual(inv_qty2, 7)
+
+
+    def test_real_live_roster_handedness_and_attributes(self):
+        zip_path = Path(__file__).resolve().parent / "content" / "live_roster.zip"
+        if not zip_path.is_file():
+            self.skipTest("server/content/live_roster.zip not present")
+        players = load_roster_players(zip_path)
+        by_name = {(p["first_name"], p["last_name"]): p for p in players}
+        expected = {
+            ("Lucas", "Duda"): ("L", "R"),
+            ("Kendrys", "Morales"): ("S", "R"),
+            ("Clayton", "Kershaw"): ("L", "L"),
+            ("Carlos", "Carrasco"): ("R", "R"),
+        }
+        for key, (bats, throws) in expected.items():
+            self.assertIn(key, by_name, f"missing {key} in live_roster.zip")
+            p = by_name[key]
+            self.assertEqual((p["bats"], p["throws"]), (bats, throws), f"wrong B/T for {key}")
+            self.assertGreater(p["speed"], 0, f"expected speed > 0 for {key}")
+            self.assertGreater(p["fielding_ability"], 0, f"expected fielding_ability > 0 for {key}")
 
 
 if __name__ == "__main__":
