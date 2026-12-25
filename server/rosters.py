@@ -226,18 +226,35 @@ def load_roster_players(zip_path):
     if att_cnt < prof_cnt or att_start + prof_cnt * _PLR_ATT_STRIDE > len(players):
         return []
 
+    # PLR_PITCH_ATT: stride 32 bytes, 1:1 with pos_code == 0 pitchers (verified against Kershaw, Chapman, Kimbrel, etc.)
+    patt_tag = players.find(b"PLR_PITCH_ATT\x00", att_start)
+    patt_cnt = 0
+    patt_start = -1
+    if patt_tag != -1 and patt_tag + 20 <= len(players):
+        patt_cnt = struct.unpack_from(">I", players, patt_tag + 16)[0]
+        patt_start = patt_tag + 20
+
+    def _clamp(v, lo=1, hi=99):
+        return max(lo, min(hi, int(v)))
+
     out = []
     seen_ids = set()
+    pitcher_seq = 0
     for i in range(prof_cnt):
         b = prof_start + i * _PLR_PROF_STRIDE
         u0 = struct.unpack_from(">I", players, b)[0]
         up4 = struct.unpack_from(">I", players, b + 16)[0]
         sp = struct.unpack_from(">i", players, b + 24)[0]
+        pos_code = (sp >> 11) & 0xF
+        p_idx = -1
+        if pos_code == 0:
+            p_idx = pitcher_seq
+            pitcher_seq += 1
+
         first = players[b + 36:b + 52].split(b"\x00", 1)[0].decode("latin1").strip()
         last = players[b + 52:b + 68].split(b"\x00", 1)[0].decode("latin1").strip()
         if not first and not last:
             continue
-        pos_code = (sp >> 11) & 0xF
         if pos_code > 8:
             continue
         online_id = struct.unpack_from(">I", players, b + 107)[0]
@@ -262,17 +279,79 @@ def load_roster_players(zip_path):
         actionshot_handle = f"{_clean_actionshot_part(last)}_{_clean_actionshot_part(first)}"
 
         ab = att_start + i * _PLR_ATT_STRIDE
-        ovr = max(40, min(99, int(players[ab + 3])))
-        con_l = max(1, min(99, int(players[ab + 4])))
-        con_r = max(1, min(99, int(players[ab + 5])))
-        pow_l = max(1, min(99, int(players[ab + 6])))
-        pow_r = max(1, min(99, int(players[ab + 7])))
-        speed = max(1, min(99, int(players[ab + 15])))
-        arm_str = max(1, min(99, int(players[ab + 18])))
-        arm_acc = max(1, min(99, int(players[ab + 19])))
-        fielding = max(1, min(99, int(players[ab + 20])))
-        reaction = max(1, min(99, int(players[ab + 21])))
+        bat_prc_fly_gb = int(players[ab + 0])
+        bat_prc_l_field = int(players[ab + 1])
+        bat_prc_r_field = int(players[ab + 2])
+        plr_att_20 = [int(v) for v in players[ab + 3:ab + 23]]
+        ovr = _clamp(players[ab + 3], 40, 99)
+        con_l = _clamp(players[ab + 4], 0, 99)
+        con_r = _clamp(players[ab + 5], 0, 99)
+        pow_l = _clamp(players[ab + 6], 0, 99)
+        pow_r = _clamp(players[ab + 7], 0, 99)
+        bat_clutch = _clamp(players[ab + 8], 0, 99)
+        bunting = _clamp(players[ab + 9], 0, 99)
+        drag_bunt = _clamp(players[ab + 10], 0, 99)
+        vision = _clamp(players[ab + 11], 0, 99)
+        discipline = _clamp(players[ab + 12], 0, 99)
+        durability = _clamp(players[ab + 13], 0, 99)
+        speed = _clamp(players[ab + 15], 0, 99)
+        br_ability = _clamp(players[ab + 16], 0, 99)
+        br_aggr = _clamp(players[ab + 17], 0, 99)
+        arm_str = _clamp(players[ab + 18], 0, 99)
+        arm_acc = _clamp(players[ab + 19], 0, 99)
+        fielding = _clamp(players[ab + 20], 0, 99)
+        reaction = _clamp(players[ab + 21], 0, 99)
+        blocking = _clamp(players[ab + 22], 0, 99)
+        potential = _clamp(players[ab + 1] if players[ab + 1] >= 40 else ovr, 40, 99)
         rarity = _rarity_from_ovr(ovr)
+
+        # Pitching attributes & repertoire from PLR_PITCH_ATT (pitchers)
+        pitch_types = []
+        pitch_controls = []
+        pitch_velocities = []
+        pitch_breaks = []
+        pitch_types_6 = [255] * 6
+        pitcher_atts_24 = [0] * 24
+        if is_pitcher and patt_start != -1 and 0 <= p_idx < patt_cnt and patt_start + (p_idx + 1) * 32 <= len(players):
+            pb = patt_start + p_idx * 32
+            pitch_types_6 = [int(v) for v in players[pb:pb + 6]]
+            pitcher_atts_24 = [int(v) for v in players[pb + 6:pb + 30]]
+            stamina = _clamp(players[pb + 6], 10, 99)
+            pit_clutch = _clamp(players[pb + 7], 1, 99)
+            h_per_bf = _clamp(players[pb + 8], 1, 99)
+            hr_per_bf = _clamp(players[pb + 9], 1, 99)
+            k_per_bf = _clamp(players[pb + 10], 1, 99)
+            bb_per_bf = _clamp(players[pb + 11], 1, 99)
+            for s in range(5):
+                pt = int(players[pb + s])
+                if pt != 255:
+                    pitch_types.append(pt)
+                    pitch_controls.append(_clamp(players[pb + 12 + s], 1, 99))
+                    pitch_velocities.append(_clamp(players[pb + 18 + s], 1, 99))
+                    pitch_breaks.append(_clamp(players[pb + 24 + s], 1, 99))
+            control = int(round(sum(pitch_controls) / len(pitch_controls))) if pitch_controls else 60
+            velocity = max(pitch_velocities) if pitch_velocities else 60
+            movement = max(pitch_breaks) if pitch_breaks else 60
+        elif is_pitcher:
+            stamina = 80 if role == "SP" else 30
+            h_per_bf = _clamp(ovr - 4, 30, 99)
+            k_per_bf = _clamp(ovr - 4, 30, 99)
+            bb_per_bf = _clamp(ovr - 6, 30, 99)
+            hr_per_bf = _clamp(ovr - 5, 30, 99)
+            pit_clutch = _clamp(ovr - 2, 30, 99)
+            control = _clamp(ovr - 4, 30, 99)
+            velocity = _clamp(ovr - 2, 30, 99)
+            movement = _clamp(ovr - 4, 30, 99)
+        else:
+            stamina = 10
+            h_per_bf = 20
+            k_per_bf = 20
+            bb_per_bf = 20
+            hr_per_bf = 20
+            pit_clutch = 20
+            control = 20
+            velocity = 20
+            movement = 20
 
         out.append({
             "id": roster_pid,
@@ -289,6 +368,7 @@ def load_roster_players(zip_path):
             "is_pitcher": 1 if is_pitcher else 0,
             "ovr": ovr,
             "rank": ovr,
+            "potential": potential,
             "rarity_id": rarity,
             "team_id": team_id,
             "mlb_team_id": team_id,
@@ -303,11 +383,39 @@ def load_roster_players(zip_path):
             "contact_left": con_l,
             "power_right": pow_r,
             "power_left": pow_l,
+            "batting_clutch": bat_clutch,
+            "bunting_ability": bunting,
+            "drag_bunting_ability": drag_bunt,
+            "plate_vision": vision,
+            "plate_discipline": discipline,
+            "durability": durability,
             "speed": speed,
+            "baserunning_ability": br_ability,
+            "baserunning_aggression": br_aggr,
             "arm_strength": arm_str,
             "arm_accuracy": arm_acc,
             "fielding_ability": fielding,
             "reaction_time": reaction,
+            "blocking": blocking,
+            "stamina": stamina,
+            "hits_per_bf": h_per_bf,
+            "k_per_bf": k_per_bf,
+            "bb_per_bf": bb_per_bf,
+            "hr_per_bf": hr_per_bf,
+            "pitching_clutch": pit_clutch,
+            "control": control,
+            "velocity": velocity,
+            "movement": movement,
+            "pitch_types": pitch_types,
+            "pitch_controls": pitch_controls,
+            "pitch_velocities": pitch_velocities,
+            "pitch_breaks": pitch_breaks,
+            "bat_prc_fly_gb": bat_prc_fly_gb,
+            "bat_prc_l_field": bat_prc_l_field,
+            "bat_prc_r_field": bat_prc_r_field,
+            "plr_att_20": plr_att_20,
+            "pitch_types_6": pitch_types_6,
+            "pitcher_atts_24": pitcher_atts_24,
             "sell_price": max(25, 100 * max(1, rarity)),
         })
     return out
