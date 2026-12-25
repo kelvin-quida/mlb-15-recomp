@@ -3261,29 +3261,30 @@ def _card_team_hsv(card):
 
 def _rating_progress_attrs(rating):
     r = int(rating or 0)
+    # Exact texture names from BCUS00236 PS3\ui\frontend\frontend.tx3 (ONLINE UTILS texture lookup).
     tiers = (
-        (0, 1350, "Spring Training", "ST"),
-        (1350, 1500, "Regular Season", "RS"),
-        (1500, 1650, "Division Series", "DS"),
-        (1650, 1800, "Championship", "CS"),
-        (1800, 2200, "World Series", "WS"),
+        (0, 1350, "Spring Training", "achievement_st"),
+        (1350, 1500, "Regular Season", "achievement_ss"),
+        (1500, 1650, "Division Series", "achievement_ds"),
+        (1650, 1800, "Championship", "achievement_cs"),
+        (1800, 2200, "World Series", "achievement_ws"),
     )
     idx = 0
-    for i, (lo, hi, _name, _abbr) in enumerate(tiers):
+    for i, (lo, hi, _name, _tex) in enumerate(tiers):
         if r >= lo:
             idx = i
-    lo, hi, cur_name, cur_abbr = tiers[idx]
-    prev_name, prev_abbr = (tiers[idx - 1][2], tiers[idx - 1][3]) if idx > 0 else (cur_name, cur_abbr)
-    next_name, next_abbr = (tiers[idx + 1][2], tiers[idx + 1][3]) if idx + 1 < len(tiers) else (cur_name, cur_abbr)
+    lo, hi, cur_name, cur_tex = tiers[idx]
+    prev_name, prev_tex = (tiers[idx - 1][2], tiers[idx - 1][3]) if idx > 0 else (cur_name, cur_tex)
+    next_name, next_tex = (tiers[idx + 1][2], tiers[idx + 1][3]) if idx + 1 < len(tiers) else (cur_name, cur_tex)
     return {
         "rating_current": r,
         "rating_min": lo,
         "rating_max": hi,
         "division_min": prev_name,
         "division_max": next_name,
-        "division_tex": cur_abbr,
-        "division_min_tex": prev_abbr,
-        "division_max_tex": next_abbr,
+        "division_tex": cur_tex,
+        "division_min_tex": prev_tex,
+        "division_max_tex": next_tex,
     }
 
 

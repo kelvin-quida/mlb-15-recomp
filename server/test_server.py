@@ -1829,7 +1829,9 @@ class DiamondDynastyAuditFixTests(unittest.TestCase):
             prog = hp.find("./progress")
             self.assertIsNotNone(prog)
             self.assertEqual(int(prog.attrib["rating_current"]), 1500)
-            self.assertEqual(prog.attrib["division_tex"], "DS")
+            self.assertEqual(prog.attrib["division_tex"], "achievement_ds")
+            self.assertEqual(prog.attrib["division_min_tex"], "achievement_ss")
+            self.assertEqual(prog.attrib["division_max_tex"], "achievement_cs")
 
             # Player card lookup by roster_player_id (owned) via arena_team.view_player (func_0072ECC8 expects <arena_player attribute_names=...>)
             owned_id = str(prof.data["squad"]["lineup"][0])
