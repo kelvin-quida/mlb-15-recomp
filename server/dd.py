@@ -573,6 +573,7 @@ def _new_profile_data(online_id="PS3Player", stubs=DEFAULT_STUBS, tickets=DEFAUL
         "logos": {},
         "games": [],
         "cloud_saves": [],
+        "tutorial_screens": [],
         "last_login": _now_iso(),
     }
 
@@ -722,6 +723,9 @@ class LocalProfile:
             if "type_id" not in card:
                 card["type_id"] = 0
                 changed = True
+        if "tutorial_screens" not in self.data or not isinstance(self.data["tutorial_screens"], list):
+            self.data["tutorial_screens"] = []
+            changed = True
         return changed
 
     @classmethod
@@ -765,6 +769,52 @@ class LocalProfile:
             self.data["username"] = xml_text(username, 32)
         self.data["last_login"] = _now_iso()
         self.save()
+
+    def get_tutorial_screens(self):
+        raw = self.data.get("tutorial_screens", [])
+        if not isinstance(raw, list):
+            return []
+        seen = set()
+        out = []
+        for entry in raw:
+            name = xml_text(entry, 128).strip()
+            if name and name not in seen:
+                seen.add(name)
+                out.append(name)
+        return out
+
+    def merge_tutorial_screens_from_xml(self, raw_data):
+        if raw_data is None:
+            return False
+        if isinstance(raw_data, bytes):
+            text = raw_data.decode("utf-8", errors="replace")
+        else:
+            text = str(raw_data)
+        text = text.replace("\x00", "").strip()
+        if not text:
+            return False
+        try:
+            root = ET.fromstring(text)
+        except ET.ParseError:
+            try:
+                root = ET.fromstring(f"<_wrap>{text}</_wrap>")
+            except ET.ParseError:
+                return False
+        existing = self.data.setdefault("tutorial_screens", [])
+        if not isinstance(existing, list):
+            existing = []
+            self.data["tutorial_screens"] = existing
+        seen = {xml_text(s, 128).strip() for s in existing if str(s).strip()}
+        added = False
+        for node in root.findall(".//tutorial_screens/screen"):
+            name = xml_text(node.attrib.get("name", ""), 128).strip()
+            if name and name not in seen:
+                seen.add(name)
+                existing.append(name)
+                added = True
+        if added:
+            self.save()
+        return added
 
     def update_team(self, params, files=None, mark_created=False):
         team = self.data.setdefault("team", default_team())

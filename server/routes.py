@@ -199,6 +199,32 @@ class Router:
             "collection_boost": "0.0",
         })
 
+    def _universal_profile_xml(self):
+        universal_profile_el = elem("universal_profile", {
+            "player_id": self.profile.player_id,
+            "username": self.profile.username,
+            "rating": self.profile.data.get("rating", 1500),
+            "currency": self.profile.stubs,
+            "client_currency_wallet_purchased": 0,
+            "client_currency_wallet_earned": self.profile.stubs,
+            "xp": 0,
+            "level": 1,
+            "level_prog": 0,
+            "cur_level_xp": 0,
+            "next_level_xp": 1000,
+        })
+        screens = self.profile.get_tutorial_screens()
+        screen_children = "".join(elem("screen", {"name": name}) for name in screens)
+        tutorial_screens_el = elem("tutorial_screens", children=screen_children)
+        return (
+            universal_profile_el
+            + tutorial_screens_el
+            + elem("last_five_games")
+            + elem("tendency_games")
+            + elem("player_history")
+            + elem("new_tags")
+        )
+
     def dispatch(self, route, params, files):
         """Return (xml_bytes, handled_bool)."""
         if not route:
@@ -260,18 +286,13 @@ class Router:
             return envelope(elem("player_profile", {"last_login": self.profile.data.get("last_login", "")})), True
 
         if route.startswith("universal_profile."):
-            return envelope(elem("universal_profile", {
-                "player_id": self.profile.player_id,
-                "username": self.profile.username,
-                "rating": self.profile.data.get("rating", 1500),
-                "currency": self.profile.stubs,
-                "client_currency_wallet_purchased": 0,
-                "client_currency_wallet_earned": self.profile.stubs,
-                "xp": 0,
-                "level": 1,
-                "level_prog": 0,
-                "cur_level_xp": 0,
-            })), True
+            if route in ("universal_profile.update", "universal_profile.update_lite"):
+                raw_data = params.get("data")
+                if not raw_data and files and "data" in files:
+                    raw_data = files["data"].get("data")
+                if raw_data:
+                    self.profile.merge_tutorial_screens_from_xml(raw_data)
+            return envelope(self._universal_profile_xml()), True
 
         # --- Diamond Dynasty & related ---
         dd_inner = handle_dd_route(

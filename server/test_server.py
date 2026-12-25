@@ -1081,6 +1081,62 @@ class DiscExtractorTests(unittest.TestCase):
             self.assertGreater(p["speed"], 0, f"expected speed > 0 for {key}")
             self.assertGreater(p["fielding_ability"], 0, f"expected fielding_ability > 0 for {key}")
 
+    def test_universal_profile_tutorial_screens_persist(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rosters = RosterStore(None)
+            prof = LocalProfile.from_name(tmp, "tut_test")
+            router = Router(prof, rosters, 10215)
+
+            # 1. Fresh profile returns <universal_profile> and empty <tutorial_screens/> directly under <response>
+            for route in ("universal_profile.view", "universal_profile.update"):
+                root = parse_xml(router.dispatch(route, {}, {})[0])
+                resp = root.find("./response")
+                self.assertIsNotNone(resp.find("./universal_profile"))
+                ts = resp.find("./tutorial_screens")
+                self.assertIsNotNone(ts)
+                self.assertEqual(ts.findall("./screen"), [])
+
+            # 2. universal_profile.update with seen screens persists and echoes them back
+            payload = (
+                '<response><universal_profile player_id="10001"/>'
+                '<tutorial_screens>'
+                '<screen name="dd_NavDiamondDynasty"/>'
+                '<screen name="dd_MySquad"/>'
+                '</tutorial_screens></response>'
+            )
+            root = parse_xml(router.dispatch("universal_profile.update", {"data": payload}, {})[0])
+            screens = [s.attrib["name"] for s in root.findall("./response/tutorial_screens/screen")]
+            self.assertEqual(screens, ["dd_NavDiamondDynasty", "dd_MySquad"])
+
+            # 3. Empty <tutorial_screens/> does not wipe out already-saved screens (union merge)
+            empty_payload = '<response><universal_profile player_id="10001"/><tutorial_screens/></response>'
+            root = parse_xml(router.dispatch("universal_profile.update", {"data": empty_payload}, {})[0])
+            screens = [s.attrib["name"] for s in root.findall("./response/tutorial_screens/screen")]
+            self.assertEqual(screens, ["dd_NavDiamondDynasty", "dd_MySquad"])
+
+            # 4. universal_profile.update_lite with files["data"] merges without duplicates
+            lite_bytes = (
+                b'<response><tutorial_screens>'
+                b'<screen name="dd_MySquad"/>'
+                b'<screen name="dd_PlayNowVsCPU"/>'
+                b'</tutorial_screens></response>'
+            )
+            root = parse_xml(router.dispatch("universal_profile.update_lite", {}, {"data": {"data": lite_bytes}})[0])
+            screens = [s.attrib["name"] for s in root.findall("./response/tutorial_screens/screen")]
+            self.assertEqual(screens, ["dd_NavDiamondDynasty", "dd_MySquad", "dd_PlayNowVsCPU"])
+
+            # 5. Reloading from disk preserves all 3 screens
+            prof2 = LocalProfile.from_name(tmp, "tut_test")
+            router2 = Router(prof2, rosters, 10215)
+            root2 = parse_xml(router2.dispatch("universal_profile.view", {}, {})[0])
+            screens2 = [s.attrib["name"] for s in root2.findall("./response/tutorial_screens/screen")]
+            self.assertEqual(screens2, ["dd_NavDiamondDynasty", "dd_MySquad", "dd_PlayNowVsCPU"])
+
+            # 6. Malformed XML does not raise or corrupt saved screens
+            root3 = parse_xml(router2.dispatch("universal_profile.update", {"data": "<broken><xml"}, {})[0])
+            screens3 = [s.attrib["name"] for s in root3.findall("./response/tutorial_screens/screen")]
+            self.assertEqual(screens3, ["dd_NavDiamondDynasty", "dd_MySquad", "dd_PlayNowVsCPU"])
+
 
 if __name__ == "__main__":
     unittest.main()
