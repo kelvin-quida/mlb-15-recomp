@@ -91,6 +91,7 @@ int      ppu_run(uint32_t entry_opd, uint32_t stack_top);
  * a game with no lifted PRX wants. */
 void     ps3_load_prx_modules(void);
 void     mlb_register_stubs(void);
+void     mlb15_online_register_hle(void);
 void     cellGame_init_from_paramsfo(const char* sfo_path);
 
 extern const char* ppu_vfs_root;              /* host dir the PS3 mount points map into */
@@ -1246,6 +1247,17 @@ int main(int argc, char** argv)
                 _putenv_s("EDGE_HLE", "0");
             else if (_stricmp(v, "on") == 0 || strcmp(v, "1") == 0)
                 _putenv_s("EDGE_HLE", "1");
+        } else if (strcmp(argv[i], "--online") == 0) {
+            _putenv_s("MLB15_LOCAL_SERVER", "1");
+            _putenv_s("PS3_NET_ONLINE", "1");
+        } else if ((v = parse_cli_flag_val(argc, argv, i, "--server-port")) != nullptr) {
+            _putenv_s("MLB15_SERVER_PORT", v);
+        } else if ((v = parse_cli_flag_val(argc, argv, i, "--server-host")) != nullptr) {
+            _putenv_s("MLB15_SERVER_HOST", v);
+        } else if ((v = parse_cli_flag_val(argc, argv, i, "--online-id")) != nullptr) {
+            _putenv_s("PS3_NP_ONLINE_ID", v);
+        } else if (strcmp(argv[i], "--online-trace") == 0) {
+            _putenv_s("MLB15_ONLINE_TRACE", "1");
         } else if (argv[i][0] != '-' && !has_cli_eboot) {
             eboot_arg = argv[i];
             has_cli_eboot = true;
@@ -1400,6 +1412,7 @@ int main(int argc, char** argv)
 
     ppu_recomp_register();   /* lifted function table -> address map */
     ps3_load_prx_modules();  /* this game's lifted system PRX, if it has any */
+    mlb15_online_register_hle(); /* opt-in online overrides MUST precede ppu_hle_init (first-match NID table) */
     ppu_hle_init();          /* firmware import NID -> HLE handlers */
     g_gcm_resync_diag_hook = cellSpurs_diag_dump;
     ppu_sysprx_register();   /* boot-critical CRT */

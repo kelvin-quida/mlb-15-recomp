@@ -182,6 +182,10 @@ set(EDGE_HLE_SOURCES
     src/spu/edge_hle_runtime.cpp
 )
 
+set(ONLINE_HLE_SOURCES
+    src/online/mlb15_online.cpp
+)
+
 add_executable(${PROJECT_NAME}
     main.cpp
     stubs.cpp
@@ -192,6 +196,7 @@ add_executable(${PROJECT_NAME}
     ${RECOMP_SOURCES}
     ${SPU_SOURCES}
     ${EDGE_HLE_SOURCES}
+    ${ONLINE_HLE_SOURCES}
 )
 
 if(NOT MSVC OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
@@ -263,6 +268,7 @@ if(WIN32)
         user32
         gdi32
         winmm
+        ws2_32
     )
 endif()
 
@@ -322,7 +328,7 @@ option(MLB15_FAST_PPU "Optimize translated PPU code with fast FP, AVX2 and FMA" 
 option(MLB15_PROFILE_SYMBOLS "Generate PDB and linker map for profiling" OFF)
 if(MSVC)
     set(MLB15_HOST_SOURCES main.cpp stubs.cpp iso_vfs.c port_extension.cpp
-        ${PS3RECOMP_SCAFFOLD} ${HLE_NID_TABLE})
+        ${ONLINE_HLE_SOURCES} ${PS3RECOMP_SCAFFOLD} ${HLE_NID_TABLE})
     set_property(SOURCE ${MLB15_HOST_SOURCES} APPEND PROPERTY COMPILE_OPTIONS /O2)
     if(MLB15_FAST_PPU)
         set_property(SOURCE ${RECOMP_SOURCES} APPEND PROPERTY COMPILE_DEFINITIONS PPU_FAST_FP)
