@@ -8,6 +8,8 @@ from xml.sax.saxutils import escape, quoteattr
 
 MLB15_MULTIPART_BOUNDARY = "t3h_bouNdaRY__41C6588A_F96A_454c_9127_6560EA204F79"
 MLB15_DEFAULT_SERVER_KEY = "T6UQcXGYS9F9Mk4v"
+# 32-byte raw ASCII key for 989fls AES-256-ECB (func_0070950C -> func_00718108 mode=3)
+MLB15_DEFAULT_FLS_KEY = "0123456789abcdef0123456789abcdef"
 
 ATTRIBUTE_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]{0,63}$")
 ROUTE_NAME = re.compile(r"^[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*){1,3}$")
@@ -254,7 +256,9 @@ class ServiceRegistry:
                 if rx is not None:
                     self.pattern_map.append((rx, name))
             else:
-                self.exact_map[norm] = name
+                # Keep the first (primary) route when services.xml maps multiple
+                # aliases to the same URI (e.g. content_updates/latest.xml).
+                self.exact_map.setdefault(norm, name)
             count += 1
         self.loaded_count = count
         return count

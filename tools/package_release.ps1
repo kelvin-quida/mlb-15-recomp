@@ -119,6 +119,24 @@ try {
         Copy-Item "bat\Play_MLB15*.bat" (Join-Path $pkgDir "bat") -Force
     }
 
+    # Include local online server scripts only (never server/content/ or server/profiles/)
+    if (Test-Path -LiteralPath "server") {
+        $srvDst = Join-Path $pkgDir "server"
+        New-Item -ItemType Directory -Force $srvDst | Out-Null
+        Get-ChildItem -LiteralPath "server" -File -Filter "*.py" | ForEach-Object {
+            Copy-Item -LiteralPath $_.FullName -Destination $srvDst -Force
+        }
+        $srvGitIgnore = Join-Path "server" ".gitignore"
+        if (Test-Path -LiteralPath $srvGitIgnore) {
+            Copy-Item -LiteralPath $srvGitIgnore -Destination $srvDst -Force
+        }
+    }
+    if (Test-Path -LiteralPath "docs\ONLINE_SERVER.md") {
+        $docsDst = Join-Path $pkgDir "docs"
+        New-Item -ItemType Directory -Force $docsDst | Out-Null
+        Copy-Item -LiteralPath "docs\ONLINE_SERVER.md" -Destination $docsDst -Force
+    }
+
     $runtimeState = if ($info.SubDirty -or $info.SubMismatched) { "dirty (-AllowDirty)" } else { "clean" }
     $branchLabel  = if ($info.SubBranch) { $info.SubBranch } else { "detached" }
     $buildInfo = @(

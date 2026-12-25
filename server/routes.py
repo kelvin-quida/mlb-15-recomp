@@ -4,8 +4,8 @@ import datetime
 import hashlib
 import uuid
 
-from dd import handle_dd_route
-from xml_proto import MLB15_DEFAULT_SERVER_KEY, bounded_int, elem, envelope, xml_text
+from dd import handle_dd_route, load_catalog_items
+from xml_proto import MLB15_DEFAULT_FLS_KEY, bounded_int, elem, envelope, xml_text
 
 # Complete set of dotted service routes discovered in BCUS00236 EBOOT.elf.
 KNOWN_ROUTES = frozenset({
@@ -131,16 +131,29 @@ KNOWN_ROUTES = frozenset({
 class Router:
     """Dispatches MLB 15 service routes to handlers and logs unhandled ones."""
 
-    def __init__(self, profile, rosters, port, log=print):
+    def __init__(self, profile, rosters, port, fls_port=None, log=print):
         self.profile = profile
         self.rosters = rosters
         self.port = port
+        self.fls_port = fls_port if fls_port is not None else (port + 1)
         self.log = log
         self.session_uuid = str(uuid.uuid4())
-        self.private_key = MLB15_DEFAULT_SERVER_KEY
+        self.private_key = MLB15_DEFAULT_FLS_KEY
+        self.catalog_items = load_catalog_items(rosters.source_dir if rosters else None)
+        self.roster_players = rosters.load_players() if rosters else []
 
     def base_url(self):
         return f"http://127.0.0.1:{self.port}"
+
+    def _content_urls_xml(self):
+        base = self.base_url().rstrip("/")
+        return elem(
+            "content_urls",
+            children=(
+                elem("content_url", {"name": "arena_teams"}, text=f"{base}/arena_teams_data/")
+                + elem("content_url", {"name": "cloud_saves"}, text=f"{base}/cloud_saves_data/")
+            ),
+        )
 
     def _login_xml(self, params):
         self.profile.touch_login()
@@ -156,7 +169,7 @@ class Router:
         })
         fls_data = elem("fls_data", {
             "server_address": "127.0.0.1",
-            "server_port": self.port,
+            "server_port": self.fls_port,
             "server_private_key": self.private_key,
             "ticket_session_uuid": self.session_uuid,
             "ticket_signature": sig,
@@ -167,7 +180,7 @@ class Router:
             "favorite_team_id": self.profile.data.get("favorite_team_id", 1),
             "telemetry_session_id": self.session_uuid,
         })
-        return login_data + fls_data + elem("content_urls") + elem("textures")
+        return login_data + fls_data + self._content_urls_xml() + elem("textures")
 
     def _player_profile_xml(self):
         return elem("player_profile", {
@@ -178,11 +191,12 @@ class Router:
             "skill_level_name": "All-Star",
             "last_login": self.profile.data.get("last_login", ""),
             "rating": self.profile.data.get("rating", 1500),
+            "elo": self.profile.data.get("rating", 1500),
             "wins": self.profile.data.get("wins", 0),
             "losses": self.profile.data.get("losses", 0),
             "stubs": self.profile.stubs,
             "tickets": self.profile.tickets,
-            "collection_boost": 0,
+            "collection_boost": "0.0",
         })
 
     def dispatch(self, route, params, files):
@@ -194,7 +208,7 @@ class Router:
         if route == "mlb_login.login":
             return envelope(self._login_xml(params)), True
         if route == "mlb_login.post_update":
-            return envelope(self._player_profile_xml() + elem("content_urls") + elem("textures")), True
+            return envelope(self._player_profile_xml() + self._content_urls_xml() + elem("textures")), True
         if route == "mlb_login.check_daily":
             return envelope(elem("daily_reward", {"available": 0, "claimed": 1, "stubs": self.profile.stubs})), True
         if route == "session.ping":
@@ -250,10 +264,24 @@ class Router:
                 "player_id": self.profile.player_id,
                 "username": self.profile.username,
                 "rating": self.profile.data.get("rating", 1500),
+                "currency": self.profile.stubs,
+                "client_currency_wallet_purchased": 0,
+                "client_currency_wallet_earned": self.profile.stubs,
+                "xp": 0,
+                "level": 1,
+                "level_prog": 0,
+                "cur_level_xp": 0,
             })), True
 
         # --- Diamond Dynasty & related ---
-        dd_inner = handle_dd_route(route, self.profile, params, files)
+        dd_inner = handle_dd_route(
+            route,
+            self.profile,
+            params,
+            files,
+            catalog_items=self.catalog_items,
+            roster_players=self.roster_players,
+        )
         if dd_inner is not None:
             return envelope(dd_inner), True
 

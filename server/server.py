@@ -11,27 +11,32 @@ import argparse
 import datetime
 import json
 import mimetypes
+import re
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from dd import DEFAULT_STUBS, DEFAULT_TICKETS, LocalProfile
+from fls import FLSServer
 from rosters import RosterStore
 from routes import KNOWN_ROUTES, Router
-from xml_proto import ServiceRegistry, parse_request_data
+from xml_proto import MLB15_DEFAULT_FLS_KEY, ServiceRegistry, parse_request_data
 
 ROOT = Path(__file__).resolve().parent
 DEFAULT_PORT = 10215
 DEFAULT_PROFILES_DIR = ROOT / "profiles"
+DEFAULT_CONTENT_DIR = ROOT / "content"
+_LOGO_PATH_RE = re.compile(r"^(?:/arena_teams_data/\d+)?/logo(\d+)\.bin$")
 
 
 class ServerState:
-    def __init__(self, *, profile, rosters, registry, router, verbose=False, log_fp=None):
+    def __init__(self, *, profile, rosters, registry, router, fls_server=None, verbose=False, log_fp=None):
         self.profile = profile
         self.rosters = rosters
         self.registry = registry
         self.router = router
+        self.fls_server = fls_server
         self.verbose = verbose
         self.log_fp = log_fp
         self.lock = threading.Lock()
@@ -55,6 +60,9 @@ def make_handler(state):
         def log_message(self, format, *args):
             # All request logging goes through state.log()
             return
+
+        def log_error(self, format, *args):
+            state.log(f"[HTTP-ERR] {format % args}")
 
         def _send_bytes(self, status, content_type, body, extra_headers=None):
             self.send_response(status)
@@ -96,6 +104,8 @@ def make_handler(state):
                     "requests": state.request_count,
                     "services_xml_loaded": state.registry.loaded_count,
                     "roster_files": sorted(state.rosters.files.keys()),
+                    "fls_port": state.fls_server.port if state.fls_server else None,
+                    "fls_hellos": state.fls_server.hello_count if state.fls_server else 0,
                 }).encode("utf-8")
                 self._send_bytes(200, "application/json;charset=utf-8", payload)
                 return
@@ -111,6 +121,19 @@ def make_handler(state):
                 data = info["path"].read_bytes()
                 state.log(f"CONTENT {info['name']} ({len(data)} bytes)")
                 self._send_bytes(200, ctype, data)
+                return
+
+            # Binary DD logo assets (/arena_teams_data/<team_id>/logo<N>.bin or /logo<N>.bin)
+            logo_match = _LOGO_PATH_RE.match(clean_path)
+            if logo_match:
+                slot = logo_match.group(1)
+                data = state.profile.get_logo_bytes(slot)
+                if data is None:
+                    state.log(f"LOGO slot={slot} -> 404 (none)")
+                    self._send_bytes(404, "text/plain", b"Not found")
+                else:
+                    state.log(f"LOGO slot={slot} ({len(data)} bytes)")
+                    self._send_bytes(200, "application/octet-stream", data)
                 return
 
             route = state.registry.resolve(clean_path)
@@ -169,6 +192,7 @@ def create_server(
     *,
     host="127.0.0.1",
     port=DEFAULT_PORT,
+    fls_port=None,
     profile_dir=DEFAULT_PROFILES_DIR,
     profile_name="player",
     online_id="PS3Player",
@@ -179,27 +203,43 @@ def create_server(
     verbose=False,
     log_fp=None,
 ):
-    profile = LocalProfile.from_name(
-        profile_dir, profile_name, online_id=online_id, stubs=stubs, tickets=tickets
-    )
     rosters = RosterStore(roster_source)
+    profile = LocalProfile.from_name(
+        profile_dir,
+        profile_name,
+        online_id=online_id,
+        stubs=stubs,
+        tickets=tickets,
+        roster_players=rosters.load_players(),
+    )
     registry = ServiceRegistry(known_routes=KNOWN_ROUTES, services_xml=services_xml)
     # Create server first so port=0 resolves to the actual bound ephemeral port
     httpd = ThreadingHTTPServer((host, port), BaseHTTPRequestHandler)
     actual_port = httpd.server_address[1]
-    router = Router(profile, rosters, actual_port)
+    bind_fls_port = fls_port if fls_port is not None else (0 if port == 0 else actual_port + 1)
+    fls_server = FLSServer(
+        host=host,
+        port=bind_fls_port,
+        private_key=MLB15_DEFAULT_FLS_KEY,
+        verbose=verbose,
+    )
+    router = Router(profile, rosters, actual_port, fls_port=fls_server.port)
     state = ServerState(
         profile=profile, rosters=rosters, registry=registry,
-        router=router, verbose=verbose, log_fp=log_fp,
+        router=router, fls_server=fls_server, verbose=verbose, log_fp=log_fp,
     )
     router.log = state.log
+    fls_server.log = state.log
+    fls_server.start()
     httpd.RequestHandlerClass = make_handler(state)
+    httpd.fls_server = fls_server
     return httpd, state
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Local loopback server for MLB 15: The Show (BCUS00236)")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT, help="TCP port on 127.0.0.1 (default: 10215)")
+    parser.add_argument("--fls-port", type=int, default=None, help="TCP port for 989fls session server (default: HTTP port + 1)")
     parser.add_argument("--profile", default="player", help="Profile save name under server/profiles/ (default: player)")
     parser.add_argument("--profile-dir", default=str(DEFAULT_PROFILES_DIR), help="Directory for profile JSON files")
     parser.add_argument("--online-id", default="PS3Player", help="Local PSN online ID (default: PS3Player)")
@@ -211,7 +251,16 @@ def main(argv=None):
     parser.add_argument("--verbose", action="store_true", help="Log request parameter names and file keys")
     args = parser.parse_args(argv)
 
+    services_xml = args.services_xml
+    if services_xml is None and (DEFAULT_CONTENT_DIR / "services.xml").is_file():
+        services_xml = DEFAULT_CONTENT_DIR / "services.xml"
+
+    roster_source = args.roster_source
+    if roster_source is None and DEFAULT_CONTENT_DIR.is_dir():
+        roster_source = DEFAULT_CONTENT_DIR
+
     log_fp = None
+    httpd = None
     if args.log_file:
         log_path = Path(args.log_file)
         log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -221,25 +270,28 @@ def main(argv=None):
         httpd, state = create_server(
             host="127.0.0.1",
             port=args.port,
+            fls_port=args.fls_port,
             profile_dir=args.profile_dir,
             profile_name=args.profile,
             online_id=args.online_id,
             stubs=args.stubs,
             tickets=args.tickets,
-            services_xml=args.services_xml,
-            roster_source=args.roster_source,
+            services_xml=services_xml,
+            roster_source=roster_source,
             verbose=args.verbose,
             log_fp=log_fp,
         )
         state.log(
             f"[mlb15] Listening on http://127.0.0.1:{httpd.server_address[1]} "
-            f"(profile={args.profile}, online_id={args.online_id}, "
+            f"(fls=127.0.0.1:{httpd.fls_server.port}, profile={args.profile}, online_id={args.online_id}, "
             f"services_xml={state.registry.loaded_count}, rosters={len(state.rosters.files)})"
         )
         httpd.serve_forever()
     except KeyboardInterrupt:
         print("\n[mlb15] Shutting down.")
     finally:
+        if httpd is not None and getattr(httpd, "fls_server", None) is not None:
+            httpd.fls_server.shutdown()
         if log_fp is not None:
             log_fp.close()
     return 0

@@ -37,6 +37,17 @@ echo Servidor local ja esta rodando na porta %SERVER_PORT%.
 goto :launch_game
 
 :start_server
+if exist "%ROOT%\server\content\live_roster.zip" goto :launch_server_proc
+set "CAN_EXTRACT=0"
+if exist "%ROOT%\mlb15_config.ini" set "CAN_EXTRACT=1"
+if exist "%ROOT%\build\mlb15_config.ini" set "CAN_EXTRACT=1"
+if exist "%ROOT%\vfs\PS3_GAME\USRDIR\MLBPS3_GD.WAD" set "CAN_EXTRACT=1"
+if "%CAN_EXTRACT%"=="0" goto :launch_server_proc
+echo Extraindo rosters locais, itens e services.xml do disco...
+"%PY_EXE%" -B server\extract_disc_assets.py
+if errorlevel 1 echo AVISO: Falha ao extrair assets do disco; continuando sem live_roster.zip.
+
+:launch_server_proc
 echo Iniciando servidor local em nova janela...
 powershell -NoProfile -Command "Start-Process -FilePath '%PY_EXE%' -ArgumentList @(%PY_PS_PREFIX%'-B','server\server.py','--port','%SERVER_PORT%','--profile','%PROFILE%','--verbose') -WorkingDirectory '%ROOT%'"
 if errorlevel 1 goto :server_warn
