@@ -4,7 +4,7 @@ import datetime
 import hashlib
 import uuid
 
-from dd import handle_dd_route, load_catalog_items
+from dd import get_xi_cpu_team, handle_dd_route, load_catalog_items
 from xml_proto import MLB15_DEFAULT_FLS_KEY, bounded_int, elem, envelope, xml_text
 
 # Complete set of dotted service routes discovered in BCUS00236 EBOOT.elf.
@@ -286,6 +286,30 @@ class Router:
             return envelope(elem("player_profile", {"last_login": self.profile.data.get("last_login", "")})), True
 
         if route.startswith("universal_profile."):
+            if route == "universal_profile.view":
+                xi = get_xi_cpu_team(params.get("player_id"))
+                if xi is not None:
+                    opp_el = elem("universal_profile", {
+                        "player_id": xi["player_id"],
+                        "username": xi["team_user"],
+                        "rating": xi["team_rating"],
+                        "currency": 0,
+                        "client_currency_wallet_purchased": 0,
+                        "client_currency_wallet_earned": 0,
+                        "xp": 0,
+                        "level": 1,
+                        "level_prog": 0,
+                        "cur_level_xp": 0,
+                        "next_level_xp": 1000,
+                    })
+                    return envelope(
+                        opp_el
+                        + elem("tutorial_screens")
+                        + elem("last_five_games")
+                        + elem("tendency_games")
+                        + elem("player_history")
+                        + elem("new_tags")
+                    ), True
             if route in ("universal_profile.update", "universal_profile.update_lite"):
                 raw_data = params.get("data")
                 if not raw_data and files and "data" in files:

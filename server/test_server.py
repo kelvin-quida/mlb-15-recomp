@@ -23,7 +23,7 @@ if str(SERVER_DIR) not in sys.path:
 from dd import SYNTHETIC_STARTER_IDS, LocalProfile, build_real_starter_squad
 from extract_disc_assets import _PureAES128Decryptor, build_live_roster_zip, wad_hash
 from fls import AES256ECB, frame_packet
-from rosters import RosterStore, load_roster_players
+from rosters import _MINOR_TO_MLB_TEAM, RosterStore, load_roster_players
 from routes import KNOWN_ROUTES, Router
 from server import create_server
 from xml_proto import (
@@ -97,6 +97,11 @@ def _assert_valid_arena_players(testcase, ap_node, expected_total=26):
             pitch_slots.add((pr, pp))
             testcase.assertEqual(p.attrib["rwodh_pos"], "-1")
             testcase.assertEqual(p.attrib["rwodh_ord"], "-1")
+        elif p.attrib["is_active"] == "true":
+            # Active position players must emit pitching_role="0" pitching_position="0"
+            # so func_00729708 does not skip them when building active roster slots 30..69.
+            testcase.assertEqual(p.attrib.get("pitching_role"), "0")
+            testcase.assertEqual(p.attrib.get("pitching_position"), "0")
         else:
             testcase.assertNotIn("pitching_role", p.attrib)
             testcase.assertNotIn("pitching_position", p.attrib)
@@ -326,14 +331,19 @@ class ProfileAndRouteTests(unittest.TestCase):
             self.assertIn("rank", arena_cards[0].attrib)
             self.assertEqual(arena_cards[0].attrib["all_positions"], "0")
 
-            # Post-game card picks returns 10 <arena_card>s + <final_result result="9" last="9"/>
+            # Post-game card picks returns 10 <arena_card>s + <final_result result="R" last="L"/> (0..9, R != L)
             before_picks = len(prof2.data["inventory"])
             picks_root = parse_xml(router2.dispatch("arena_player.create_picks", {"game_id": "g1"}, {})[0])
-            self.assertEqual(len(picks_root.findall("./response/arena_cards/arena_card")), 10)
+            pick_cards = picks_root.findall("./response/arena_cards/arena_card")
+            self.assertEqual(len(pick_cards), 10)
             fr = picks_root.find("./response/final_result")
-            self.assertEqual(fr.attrib["result"], "9")
-            self.assertEqual(fr.attrib["last"], "9")
+            res_idx = int(fr.attrib["result"])
+            last_idx = int(fr.attrib["last"])
+            self.assertTrue(0 <= res_idx <= 9)
+            self.assertTrue(0 <= last_idx <= 9)
+            self.assertNotEqual(res_idx, last_idx)
             self.assertEqual(len(prof2.data["inventory"]), before_picks + 1)
+            self.assertIn(pick_cards[res_idx].attrib["id"], prof2.data["inventory"])
 
             # CPU game start + finish awards stubs & records win
             start_raw, _ = router2.dispatch("game_player.create_game_and_join_server_cpu", {}, {})
@@ -608,13 +618,53 @@ class ProfileAndRouteTests(unittest.TestCase):
                     self.assertIn(n.attrib["bat_hand"], ("R", "L", "S"))
                     self.assertIn("team", n.attrib)
 
-            # arena_home.panels returns matching <squad_stats>
+            # arena_home.panels returns matching <squad_stats> and 9 populated <roster>/<position> badges
             hp_resp = parse_xml(
                 router.dispatch("arena_home.panels", {}, {})[0]
             ).find("./response")
             hp_stats = hp_resp.find("./squad_stats")
             self.assertIsNotNone(hp_stats)
             self.assertEqual(hp_stats.attrib, vl_stats.attrib)
+
+            # Verify FA/Legend team ID (32) clamps to 30 in home_panels_roster_xml
+            legend_id = str(prof.data["squad"]["lineup"][0])
+            orig_mlb_team_id = prof.data["inventory"][legend_id].get("mlb_team_id")
+            orig_team_id = prof.data["inventory"][legend_id].get("team_id")
+            prof.data["inventory"][legend_id]["mlb_team_id"] = 32
+            prof.data["inventory"][legend_id]["team_id"] = 32
+            try:
+                hp_resp = parse_xml(
+                    router.dispatch("arena_home.panels", {}, {})[0]
+                ).find("./response")
+                hp_roster = hp_resp.find("./roster")
+                self.assertIsNotNone(hp_roster)
+                self.assertEqual(int(hp_roster.attrib["count"]), 9)
+                badges = hp_roster.findall("./position")
+                self.assertEqual(len(badges), 9)
+                self.assertEqual([int(b.attrib["pos_value"]) for b in badges], list(range(9)))
+                self.assertEqual(int(badges[0].attrib["id"]), int(prof.data["squad"]["starters"][0]))
+                for b in badges:
+                    self.assertTrue(b.attrib.get("name"))
+                    self.assertGreater(int(b.attrib["ovr"]), 0)
+                    self.assertGreater(int(b.attrib["roster_id"]), 0)
+                    quality = int(b.attrib["quality"])
+                    team = int(b.attrib["team"])
+                    self.assertTrue(0 <= quality <= 4, f"quality out of range: {quality}")
+                    self.assertTrue(0 <= team <= 30, f"team out of range: {team}")
+                # Catcher (lineup[0]) with mlb_team_id=32 must clamp team to 30
+                catcher_badge = next(b for b in badges if int(b.attrib["id"]) == int(legend_id))
+                self.assertEqual(catcher_badge.attrib["team"], "30")
+                self.assertEqual(catcher_badge.attrib["mlb_team_color"], "30")
+                self.assertEqual(catcher_badge.attrib["mlb_team_id"], "32")
+            finally:
+                if orig_mlb_team_id is None:
+                    prof.data["inventory"][legend_id].pop("mlb_team_id", None)
+                else:
+                    prof.data["inventory"][legend_id]["mlb_team_id"] = orig_mlb_team_id
+                if orig_team_id is None:
+                    prof.data["inventory"][legend_id].pop("team_id", None)
+                else:
+                    prof.data["inventory"][legend_id]["team_id"] = orig_team_id
 
             # Assign via roster_id -> persists cleanly without duplicates
             old_cf = prof.data["squad"]["lineup"][6]
@@ -1054,10 +1104,12 @@ class DiscExtractorTests(unittest.TestCase):
             inv_qty = int(prof.data["inventory"].get("14001", {}).get("quantity", 0)) + int(prof.data["inventory"].get("14002", {}).get("quantity", 0))
             self.assertEqual(inv_qty, 6)
 
-            # Verify create_postgame_picks also uses real players
-            cands, win_idx = prof.create_postgame_picks(roster_players=loaded)
+            # Verify create_postgame_picks also uses real players (10 slots, distinct result/last)
+            cands, win_idx, last_idx = prof.create_postgame_picks(roster_players=loaded)
             self.assertEqual(len(cands), 10)
-            self.assertEqual(win_idx, 9)
+            self.assertTrue(0 <= win_idx <= 9)
+            self.assertTrue(0 <= last_idx <= 9)
+            self.assertNotEqual(win_idx, last_idx)
             inv_qty2 = int(prof.data["inventory"].get("14001", {}).get("quantity", 0)) + int(prof.data["inventory"].get("14002", {}).get("quantity", 0))
             self.assertEqual(inv_qty2, 7)
 
@@ -1080,6 +1132,32 @@ class DiscExtractorTests(unittest.TestCase):
             self.assertEqual((p["bats"], p["throws"]), (bats, throws), f"wrong B/T for {key}")
             self.assertGreater(p["speed"], 0, f"expected speed > 0 for {key}")
             self.assertGreater(p["fielding_ability"], 0, f"expected fielding_ability > 0 for {key}")
+
+    def test_minor_league_team_affiliation_mapping(self):
+        for label, tier in (
+            ("AAA", range(34, 64)),
+            ("AA", range(64, 94)),
+            ("A", range(94, 124)),
+        ):
+            mapped = [_MINOR_TO_MLB_TEAM[t] for t in tier]
+            self.assertEqual(sorted(mapped), list(range(30)), f"{label} tier is not bijective onto 0..29")
+
+        zip_path = Path(__file__).resolve().parent / "content" / "live_roster.zip"
+        if not zip_path.is_file():
+            self.skipTest("server/content/live_roster.zip not present")
+        players = load_roster_players(zip_path)
+        by_rid = {p["roster_player_id"]: p for p in players}
+
+        garcia = by_rid[15458]
+        self.assertEqual(
+            (garcia["team_id"], garcia["mlb_team_id"], garcia["original_team_id"]),
+            (24, 24, 24),
+        )
+        peralta = by_rid[15498]
+        self.assertEqual(
+            (peralta["team_id"], peralta["mlb_team_id"], peralta["original_team_id"]),
+            (25, 25, 25),
+        )
 
     def test_universal_profile_tutorial_screens_persist(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1136,6 +1214,495 @@ class DiscExtractorTests(unittest.TestCase):
             root3 = parse_xml(router2.dispatch("universal_profile.update", {"data": "<broken><xml"}, {})[0])
             screens3 = [s.attrib["name"] for s in root3.findall("./response/tutorial_screens/screen")]
             self.assertEqual(screens3, ["dd_NavDiamondDynasty", "dd_MySquad", "dd_PlayNowVsCPU"])
+
+
+class DiamondDynastyPlayTests(unittest.TestCase):
+    def test_vscpu_values_schema_and_live_roster_ratings(self):
+        zip_path = Path(__file__).resolve().parent / "content" / "live_roster.zip"
+        rosters = RosterStore(zip_path.parent) if zip_path.is_file() else RosterStore()
+        with tempfile.TemporaryDirectory() as tmp:
+            prof = LocalProfile.from_name(tmp, "vscpu_test")
+            router = Router(prof, rosters, 10215)
+            raw, ok = router.dispatch("mlb_players.vscpu_values", {}, {})
+            self.assertTrue(ok)
+            root = parse_xml(raw)
+            self.assertEqual(root.find("./status/id").text, "0")
+            vs = root.find("./response/vscpu_value")
+            self.assertIsNotNone(vs)
+
+            skill_levels = vs.findall("./skill_level")
+            self.assertEqual(
+                [s.attrib["name"] for s in skill_levels],
+                ["Rookie", "Veteran", "All-Star", "Hall of Fame", "Legend"],
+            )
+            req_attrs = (
+                "team_id", "division", "win_value", "loss_value", "record",
+                "team_avg", "team_era", "con_val", "pwr_val", "spd_val",
+                "def_val", "pit_val", "bat_val", "ovr_val",
+                "common", "bronze", "silver", "gold", "diamond",
+            )
+            for sk in skill_levels:
+                teams = sk.findall("./team")
+                self.assertEqual(len(teams), 30)
+                self.assertEqual([int(t.attrib["team_id"]) for t in teams], list(range(30)))
+                for t in teams:
+                    for attr in req_attrs:
+                        self.assertIn(attr, t.attrib)
+                        self.assertTrue(str(t.attrib[attr]).strip(), f"empty {attr}")
+                    odds_sum = sum(int(t.attrib[k]) for k in ("common", "bronze", "silver", "gold", "diamond"))
+                    self.assertEqual(odds_sum, 100)
+                    for rkey in ("con_val", "pwr_val", "spd_val", "def_val", "pit_val", "bat_val", "ovr_val"):
+                        val = int(t.attrib[rkey])
+                        self.assertTrue(40 <= val <= 99, f"{rkey}={val} out of range for team {t.attrib['team_id']}")
+
+    def test_find_xi_teams_opponent_view_and_profile(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            prof = LocalProfile.from_name(tmp, "xi_test")
+            router = Router(prof, RosterStore(), 10215)
+
+            raw, ok = router.dispatch("arena_team.find_xi_teams", {}, {})
+            self.assertTrue(ok)
+            vs = parse_xml(raw).find("./response/vscpu_value")
+            self.assertIsNotNone(vs)
+            skill_levels = vs.findall("./skill_level")
+            self.assertEqual(len(skill_levels), 5)
+            req_attrs = (
+                "team_id", "player_id", "team_name", "team_location", "team_user",
+                "team_tier", "team_rating", "win_value", "loss_value", "record",
+                "team_avg", "team_era", "bat_val", "pit_val", "def_val", "ovr_val",
+                "con_val", "pwr_val", "spd_val", "common", "bronze", "silver", "gold", "diamond",
+            )
+            for sk in skill_levels:
+                teams = sk.findall("./team")
+                self.assertEqual([int(t.attrib["team_id"]) for t in teams], list(range(20001, 20007)))
+                for t in teams:
+                    for attr in req_attrs:
+                        self.assertIn(attr, t.attrib)
+                        self.assertTrue(str(t.attrib[attr]).strip(), f"empty {attr}")
+                    self.assertEqual(sum(int(t.attrib[k]) for k in ("common", "bronze", "silver", "gold", "diamond")), 100)
+
+            # Opponent arena_team.view returns valid 25-man active CPU squad
+            opp_raw, ok = router.dispatch("arena_team.view", {"player_id": "20001"}, {})
+            self.assertTrue(ok)
+            opp_root = parse_xml(opp_raw)
+            self.assertEqual(opp_root.find("./response/arena_team").attrib["id"], "20001")
+            _assert_valid_arena_players(self, opp_root.find("./response/arena_players"), expected_total=25)
+
+            # Opponent universal_profile.view returns CPU opponent metadata
+            up_raw, ok = router.dispatch("universal_profile.view", {"player_id": "20001"}, {})
+            self.assertTrue(ok)
+            up = parse_xml(up_raw).find("./response/universal_profile")
+            self.assertEqual(up.attrib["player_id"], "20001")
+            self.assertEqual(up.attrib["username"], "CPU_EmeraldAces")
+            self.assertEqual(up.attrib["rating"], "1280")
+
+    def test_arena_teams_data_xml_endpoints_http(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            httpd, state = create_server(
+                port=0,
+                fls_port=0,
+                profile_dir=Path(tmp) / "profiles",
+                profile_name="teamxml_http",
+                online_id="TeamXmlUser",
+            )
+            port = httpd.server_address[1]
+            t = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t.start()
+            try:
+                base = f"http://127.0.0.1:{port}"
+                for tid in (10001, 20001, 99999):
+                    with urllib.request.urlopen(f"{base}/arena_teams_data/{tid}/team.xml", timeout=5) as resp:
+                        self.assertEqual(resp.status, 200)
+                        self.assertIn("application/xml", resp.headers.get("Content-Type", ""))
+                        root = parse_xml(resp.read())
+                        self.assertEqual(root.find("./status/id").text, "0")
+                        at = root.find("./response/arena_team")
+                        self.assertIsNotNone(at)
+                        self.assertEqual(int(at.attrib["id"]), tid)
+                        for hsv in (
+                            "primary_hue", "primary_saturation", "primary_brightness",
+                            "secondary_hue", "secondary_saturation", "secondary_brightness",
+                            "tertiary_hue", "tertiary_saturation", "tertiary_brightness",
+                        ):
+                            self.assertIn(hsv, at.attrib)
+
+                with urllib.request.urlopen(f"{base}/arena_teams_data/10001/player.xml", timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+                    raw = resp.read()
+                    self.assertLess(len(raw), 8192)
+                    root = parse_xml(raw)
+                    self.assertEqual(root.find("./status/id").text, "0")
+                    self.assertIsNotNone(root.find("./response/arena_players"))
+
+                # Non-local team logo returns 404 cleanly
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(f"{base}/arena_teams_data/20001/logo0.bin", timeout=5)
+                self.assertEqual(ctx.exception.code, 404)
+                ctx.exception.close()
+
+                self.assertEqual(state.unhandled_routes, [])
+            finally:
+                httpd.fls_server.shutdown()
+                httpd.shutdown()
+                httpd.server_close()
+
+    def test_cpu_game_lifecycle_no_double_settle(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            prof = LocalProfile.from_name(tmp, "game_life", stubs=1000)
+            prof.data["team"]["created"] = True
+            prof.save()
+            router = Router(prof, RosterStore(), 10215)
+
+            start_raw, ok = router.dispatch(
+                "game_player.create_game_and_join_server_cpu",
+                {
+                    "game[host_player_id]": "10001",
+                    "game[host_team_id]": "10001",
+                    "game[remote_player_id]": "20001",
+                    "game[remote_team_id]": "20001",
+                    "game[game_type]": "ARENA",
+                },
+                {},
+            )
+            self.assertTrue(ok)
+            game_el = parse_xml(start_raw).find("./response/game")
+            gid = game_el.attrib["id"]
+            self.assertTrue(gid.isdigit())
+            self.assertGreater(int(gid), 0)
+
+            ps_raw, ok = router.dispatch(
+                "game_player.post_stats",
+                {
+                    "game_id": gid,
+                    "stats[b_runs]": "5",
+                    "stats[opp_b_runs]": "2",
+                    "stats[b_hits]": "9",
+                    "stats[opp_b_hits]": "6",
+                    "stats[f_errors]": "0",
+                    "stats[opp_f_errors]": "1",
+                    "stats[innings_played]": "9",
+                    "stats[win_p_name]": "Turner",
+                    "stats[lose_p_name]": "Smith",
+                },
+                {},
+            )
+            self.assertTrue(ok)
+            self.assertEqual(parse_xml(ps_raw).find("./response/game").attrib["wins"], "1")
+            self.assertEqual(prof.stubs, 1250)
+
+            fin_raw, ok = router.dispatch(
+                "game_player.finish",
+                {"game_id": gid, "player_id": "10001", "team_id": "10001"},
+                {},
+            )
+            self.assertTrue(ok)
+            # Must NOT double-count wins or stubs
+            self.assertEqual(parse_xml(fin_raw).find("./response/game").attrib["wins"], "1")
+            self.assertEqual(prof.stubs, 1250)
+            self.assertEqual(prof.data["wins"], 1)
+            self.assertEqual(prof.data["losses"], 0)
+
+            # Summary, details, and extra_innings return expected XML structures
+            sum_root = parse_xml(router.dispatch("arena_game.summary", {"id": gid}, {})[0])
+            ags = sum_root.find("./response/arena_game_summary")
+            self.assertIsNotNone(ags)
+            for tag in ("home_team", "away_team", "linescore", "winning_pitcher", "losing_pitcher", "potg"):
+                self.assertIsNotNone(ags.find(f"./{tag}"))
+            ls = ags.find("./linescore")
+            self.assertEqual(ls.attrib["home_runs"], "5")
+            self.assertEqual(ls.attrib["away_runs"], "2")
+
+            det_root = parse_xml(router.dispatch("arena_game.details", {"id": gid}, {})[0])
+            agd = det_root.find("./response/arena_game_details")
+            self.assertIsNotNone(agd)
+            self.assertEqual(agd.find("./home_team").attrib["id"], "10001")
+            self.assertEqual(agd.find("./away_team").attrib["id"], "20001")
+
+            ei_root = parse_xml(router.dispatch("arena_game.extra_innings", {}, {})[0])
+            self.assertIsNotNone(ei_root.find("./response/extra_innings"))
+
+    def test_vscpu_view_by_team_returns_real_mlb_team_and_stats(self):
+        zip_path = Path(__file__).resolve().parent / "content" / "live_roster.zip"
+        rosters = RosterStore(zip_path.parent) if zip_path.is_file() else RosterStore()
+        team_stats_attrs = (
+            "username", "tier",
+            "team_avg", "team_home_runs_per_9", "team_runs_per_9", "team_stolen_bases_per_9",
+            "team_era", "team_strikeouts_per_9", "team_runs_against_per_9", "team_home_runs_against_per_9",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            prof = LocalProfile.from_name(tmp, "mlb_cpu_test", online_id="LocalOwner")
+            prof.data["team"]["created"] = True
+            prof.data["team"]["name"] = "My Custom Team"
+            prof.data["team"]["location"] = "Brazil"
+            prof.save()
+            router = Router(prof, rosters, 10215)
+
+            for tid, expected_loc, expected_name, expected_abbr in (
+                (0, "Baltimore", "Orioles", "BAL"),
+                (1, "Boston", "Red Sox", "BOS"),
+            ):
+                raw, ok = router.dispatch("arena_team.view_by_team", {"team_id": str(tid)}, {})
+                self.assertTrue(ok)
+                root = parse_xml(raw)
+                at = root.find("./response/arena_team")
+                self.assertIsNotNone(at)
+                self.assertEqual(at.attrib["id"], str(tid))
+                self.assertEqual(at.attrib["location"], expected_loc)
+                self.assertEqual(at.attrib["name"], expected_name)
+                self.assertEqual(at.attrib["abbreviation"], expected_abbr)
+                self.assertEqual(at.attrib["username"], "MLB CPU")
+                self.assertEqual(at.attrib["tier"], "AL East")
+                self.assertNotEqual(at.attrib["name"], "My Custom Team")
+                for attr in team_stats_attrs:
+                    self.assertIn(attr, at.attrib)
+                    self.assertTrue(str(at.attrib[attr]).strip(), f"empty {attr}")
+                _assert_valid_arena_players(self, root.find("./response/arena_players"), expected_total=25)
+
+            # User's own arena_team.view also includes all TeamStats attributes
+            my_root = parse_xml(router.dispatch("arena_team.view", {"player_id": "10001"}, {})[0])
+            my_at = my_root.find("./response/arena_team")
+            for attr in team_stats_attrs:
+                self.assertIn(attr, my_at.attrib)
+                self.assertTrue(str(my_at.attrib[attr]).strip(), f"empty {attr}")
+
+    def test_arena_teams_data_mlb_cpu_http(self):
+        team_stats_attrs = (
+            "username", "tier",
+            "team_avg", "team_home_runs_per_9", "team_runs_per_9", "team_stolen_bases_per_9",
+            "team_era", "team_strikeouts_per_9", "team_runs_against_per_9", "team_home_runs_against_per_9",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            httpd, state = create_server(
+                port=0,
+                fls_port=0,
+                profile_dir=Path(tmp) / "profiles",
+                profile_name="mlb_teamxml_http",
+                online_id="MlbXmlUser",
+            )
+            port = httpd.server_address[1]
+            t = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t.start()
+            try:
+                base = f"http://127.0.0.1:{port}"
+                with urllib.request.urlopen(f"{base}/arena_teams_data/1/team.xml", timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+                    at = parse_xml(resp.read()).find("./response/arena_team")
+                    self.assertIsNotNone(at)
+                    self.assertEqual(at.attrib["id"], "1")
+                    self.assertEqual(at.attrib["name"], "Red Sox")
+                    for attr in team_stats_attrs:
+                        self.assertIn(attr, at.attrib)
+                        self.assertTrue(str(at.attrib[attr]).strip())
+
+                with urllib.request.urlopen(f"{base}/arena_teams_data/10001/team.xml", timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+                    at = parse_xml(resp.read()).find("./response/arena_team")
+                    self.assertIsNotNone(at)
+                    self.assertEqual(at.attrib["id"], "10001")
+                    self.assertEqual(at.attrib["username"], "MlbXmlUser")
+                    for attr in team_stats_attrs:
+                        self.assertIn(attr, at.attrib)
+                        self.assertTrue(str(at.attrib[attr]).strip())
+
+                self.assertEqual(state.unhandled_routes, [])
+            finally:
+                httpd.fls_server.shutdown()
+                httpd.shutdown()
+                httpd.server_close()
+
+    def test_quit_zero_zero_not_win_and_team_stats_accumulate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            prof = LocalProfile.from_name(tmp, "quit_stats", stubs=1000)
+            prof.data["team"]["created"] = True
+            prof.save()
+            router = Router(prof, RosterStore(), 10215)
+
+            # Game 1: quit at 0-0 (is_complete=false) -> loss, NOT win
+            g1_raw, _ = router.dispatch(
+                "game_player.create_game_and_join_server",
+                {
+                    "game[host_player_id]": "10001",
+                    "game[host_team_id]": "10001",
+                    "game[remote_player_id]": "0",
+                    "game[remote_team_id]": "0",
+                    "game[game_type]": "ARENA",
+                },
+                {},
+            )
+            gid1 = parse_xml(g1_raw).find("./response/game").attrib["id"]
+            ps1_raw, _ = router.dispatch(
+                "game_player.post_stats",
+                {
+                    "game_id": gid1,
+                    "stats[b_runs]": "0",
+                    "stats[opp_b_runs]": "0",
+                    "stats[is_complete]": "false",
+                    "stats[innings_played]": "1",
+                },
+                {},
+            )
+            g1_res = parse_xml(ps1_raw).find("./response/game")
+            self.assertEqual(g1_res.attrib["wins"], "0")
+            self.assertEqual(g1_res.attrib["losses"], "1")
+
+            # Game 1 summary resolves MLB team 0 (Baltimore Orioles), NOT XI fallback 20001
+            sum1 = parse_xml(router.dispatch("arena_game.summary", {"id": gid1}, {})[0])
+            self.assertEqual(sum1.find("./response/arena_game_summary/away_team").attrib["id"], "0")
+            self.assertEqual(sum1.find("./response/arena_game_summary/away_team").attrib["name"], "Orioles")
+
+            # Game 2: complete win with batting & pitching stats updates team_avg & team_era
+            g2_raw, _ = router.dispatch(
+                "game_player.create_game_and_join_server",
+                {
+                    "game[host_player_id]": "10001",
+                    "game[host_team_id]": "10001",
+                    "game[remote_player_id]": "0",
+                    "game[remote_team_id]": "1",
+                    "game[game_type]": "ARENA",
+                },
+                {},
+            )
+            gid2 = parse_xml(g2_raw).find("./response/game").attrib["id"]
+            router.dispatch(
+                "game_player.post_stats",
+                {
+                    "game_id": gid2,
+                    "stats[is_complete]": "true",
+                    "stats[b_at_bats]": "32",
+                    "stats[b_hits]": "10",
+                    "stats[b_runs]": "6",
+                    "stats[b_hr]": "2",
+                    "stats[b_stolen_bases]": "1",
+                    "stats[innings_played]": "9",
+                    "stats[p_earned_runs]": "2",
+                    "stats[p_innings_pitched]": "9",
+                    "stats[p_k]": "11",
+                    "stats[p_runs_given_up]": "3",
+                    "stats[opp_b_runs]": "3",
+                    "stats[opp_b_hr]": "1",
+                },
+                {},
+            )
+            router.dispatch(
+                "arena_player.update_stats",
+                {"game_id": gid2, "home_team": "10001", "away_team": "1", "cpu_team": "1", "skill_level": "All-Star"},
+                {},
+            )
+            self.assertEqual(prof.data["wins"], 1)
+            self.assertEqual(prof.data["losses"], 1)
+            my_at = parse_xml(router.dispatch("arena_team.view", {"player_id": "10001"}, {})[0]).find("./response/arena_team")
+            self.assertEqual(my_at.attrib["team_avg"], ".312")
+            self.assertEqual(my_at.attrib["team_era"], "2.00")
+            self.assertEqual(my_at.attrib["team_strikeouts_per_9"], "11.00")
+            self.assertEqual(my_at.attrib["team_home_runs_against_per_9"], "1.00")
+
+    def test_postgame_create_picks_10_cards_and_saves_exact_winner(self):
+        zip_path = Path(__file__).resolve().parent / "content" / "live_roster.zip"
+        rosters = RosterStore(zip_path.parent) if zip_path.is_file() else RosterStore()
+        with tempfile.TemporaryDirectory() as tmp:
+            prof = LocalProfile.from_name(tmp, "picks_exact", online_id="PickerUser", roster_players=rosters.players if hasattr(rosters, "players") else None)
+            router = Router(prof, rosters, 10215)
+            raw, ok = router.dispatch("arena_player.create_picks", {"game_id": "100003"}, {})
+            self.assertTrue(ok)
+            root = parse_xml(raw)
+            ac_el = root.find("./response/arena_cards")
+            self.assertEqual(ac_el.attrib["count"], "10")
+            cards = ac_el.findall("./arena_card")
+            self.assertEqual(len(cards), 10)
+            fr = root.find("./response/final_result")
+            res_idx = int(fr.attrib["result"])
+            last_idx = int(fr.attrib["last"])
+            self.assertTrue(0 <= res_idx <= 9)
+            self.assertTrue(0 <= last_idx <= 9)
+            self.assertNotEqual(res_idx, last_idx)
+
+            winner_id = cards[res_idx].attrib["id"]
+            self.assertIn(winner_id, prof.data["inventory"])
+            winner = prof.data["inventory"][winner_id]
+
+            inv_root = parse_xml(router.dispatch("inventory.view", {}, {})[0])
+            inv_ids = [el.attrib["id"] for el in inv_root.findall("./response/items/item")]
+            self.assertIn(winner_id, inv_ids)
+
+            pos = str(winner.get("role") or winner.get("position") or "SP").strip().upper()
+            if winner.get("is_pitcher"):
+                tab = pos if pos in ("SP", "RP", "CP") else "RP"
+            else:
+                tab = pos if pos in ("C", "1B", "2B", "3B", "SS", "LF", "CF", "RF") else "1B"
+            sq_root = parse_xml(router.dispatch("arena_squad.view_inventory", {"filter_pos_name": tab}, {})[0])
+            sq_ids = [el.attrib["id"] for el in sq_root.findall("./response/arena_cards/arena_card")]
+            self.assertIn(winner_id, sq_ids)
+
+    def test_postgame_summary_uses_update_stats_teams_and_rating_init(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            prof = LocalProfile.from_name(tmp, "summary_fix", online_id="PS3Player", stubs=5000)
+            prof.data["team"]["created"] = True
+            prof.data["team"]["name"] = "Brazil Holys"
+            prof.data["team"]["location"] = "Brazil"
+            prof.save()
+            router = Router(prof, RosterStore(), 10215)
+
+            # Simulate exact Play vs CPU mid-game exit sequence where create_game sends slot indices (1, 0)
+            g_raw, _ = router.dispatch(
+                "game_player.create_game_and_join_server",
+                {
+                    "game[host_player_id]": "10001",
+                    "game[host_team_id]": "1",
+                    "game[remote_player_id]": "0",
+                    "game[remote_team_id]": "0",
+                    "game[game_type]": "ARENA",
+                },
+                {},
+            )
+            gid = parse_xml(g_raw).find("./response/game").attrib["id"]
+            router.dispatch(
+                "game_player.post_stats",
+                {
+                    "game_id": gid,
+                    "stats[b_runs]": "0",
+                    "stats[opp_b_runs]": "0",
+                    "stats[is_complete]": "false",
+                    "stats[innings_played]": "1",
+                },
+                {},
+            )
+            router.dispatch(
+                "arena_player.update_stats",
+                {
+                    "game_id": gid,
+                    "home_team": "10001",
+                    "away_team": "1",
+                    "cpu_team": "1",
+                    "home_won": "false",
+                    "inning": "1",
+                    "skill_level": "1",
+                },
+                {},
+            )
+            sum_root = parse_xml(router.dispatch("arena_game.summary", {"id": gid}, {})[0])
+            ags = sum_root.find("./response/arena_game_summary")
+            home_el = ags.find("./home_team")
+            away_el = ags.find("./away_team")
+            self.assertEqual(home_el.attrib["id"], "10001")
+            self.assertEqual(home_el.attrib["name"], "Brazil Holys")
+            self.assertEqual(home_el.attrib["rating_init"], "1500")
+            self.assertEqual(home_el.attrib["rating_end"], "1500")
+            self.assertEqual(home_el.attrib["rating_change"], "0")
+            self.assertEqual(away_el.attrib["id"], "1")
+            self.assertEqual(away_el.attrib["name"], "Red Sox")
+            self.assertEqual(away_el.attrib["location"], "Boston")
+            self.assertEqual(away_el.attrib["rating_init"], "1555")
+            self.assertEqual(away_el.attrib["rating_end"], "1555")
+            self.assertEqual(away_el.attrib["rating_change"], "0")
+            self.assertEqual(ags.attrib["winning_team"], "Red Sox")
+            for tag in ("winning_pitcher", "losing_pitcher", "potg"):
+                el = ags.find(f"./{tag}")
+                for k in ("stat1_name", "stat1_val", "stat2_name", "stat2_val", "stat3_name", "stat3_val", "stat4_name", "stat4_val"):
+                    self.assertIn(k, el.attrib)
+
+            det_root = parse_xml(router.dispatch("arena_game.details", {"id": gid}, {})[0])
+            self.assertEqual(det_root.find("./response/arena_game_details/home_team").attrib["id"], "10001")
+            self.assertEqual(det_root.find("./response/arena_game_details/away_team").attrib["id"], "1")
 
 
 if __name__ == "__main__":

@@ -17,17 +17,19 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from dd import DEFAULT_STUBS, DEFAULT_TICKETS, LocalProfile
+from dd import DEFAULT_STUBS, DEFAULT_TICKETS, LocalProfile, team_xml_for_id
 from fls import FLSServer
 from rosters import RosterStore
 from routes import KNOWN_ROUTES, Router
-from xml_proto import MLB15_DEFAULT_FLS_KEY, ServiceRegistry, parse_request_data
+from xml_proto import MLB15_DEFAULT_FLS_KEY, ServiceRegistry, elem, envelope, parse_request_data
 
 ROOT = Path(__file__).resolve().parent
 DEFAULT_PORT = 10215
 DEFAULT_PROFILES_DIR = ROOT / "profiles"
 DEFAULT_CONTENT_DIR = ROOT / "content"
-_LOGO_PATH_RE = re.compile(r"^(?:/arena_teams_data/\d+)?/logo(\d+)\.bin$")
+_LOGO_PATH_RE = re.compile(r"^(?:/arena_teams_data/(\d+))?/logo(\d+)\.bin$")
+_TEAM_XML_PATH_RE = re.compile(r"^/arena_teams_data/(\d+)/team\.xml$")
+_PLAYER_XML_PATH_RE = re.compile(r"^/arena_teams_data/(\d+)/player\.xml$")
 
 
 class ServerState:
@@ -126,7 +128,11 @@ def make_handler(state):
             # Binary DD logo assets (/arena_teams_data/<team_id>/logo<N>.bin or /logo<N>.bin)
             logo_match = _LOGO_PATH_RE.match(clean_path)
             if logo_match:
-                slot = logo_match.group(1)
+                team_id_str, slot = logo_match.group(1), logo_match.group(2)
+                if team_id_str is not None and int(team_id_str) != state.profile.player_id:
+                    state.log(f"LOGO team_id={team_id_str} slot={slot} -> 404 (none)")
+                    self._send_bytes(404, "text/plain", b"Not found")
+                    return
                 data = state.profile.get_logo_bytes(slot)
                 if data is None:
                     state.log(f"LOGO slot={slot} -> 404 (none)")
@@ -134,6 +140,40 @@ def make_handler(state):
                 else:
                     state.log(f"LOGO slot={slot} ({len(data)} bytes)")
                     self._send_bytes(200, "application/octet-stream", data)
+                return
+
+            # Static/cached DD team.xml (/arena_teams_data/<team_id>/team.xml)
+            team_xml_match = _TEAM_XML_PATH_RE.match(clean_path)
+            if team_xml_match:
+                team_id = int(team_xml_match.group(1))
+                with state.lock:
+                    state.request_count += 1
+                    xml_body = envelope(
+                        team_xml_for_id(
+                            state.profile,
+                            team_id,
+                            roster_players=state.router.roster_players,
+                        )
+                    )
+                state.log(f"TEAM_XML team_id={team_id} ({len(xml_body)}B)")
+                extra = {
+                    "Set-Cookie": f"_mlb15_session={state.router.session_uuid}; Path=/",
+                }
+                self._send_bytes(200, "application/xml;charset=utf-8", xml_body, extra_headers=extra)
+                return
+
+            # Static/cached DD player.xml (/arena_teams_data/<team_id>/player.xml, client buffer is 0x2000B)
+            player_xml_match = _PLAYER_XML_PATH_RE.match(clean_path)
+            if player_xml_match:
+                team_id = int(player_xml_match.group(1))
+                with state.lock:
+                    state.request_count += 1
+                    xml_body = envelope(elem("arena_players", {"total": 0}))
+                state.log(f"PLAYER_XML team_id={team_id} ({len(xml_body)}B)")
+                extra = {
+                    "Set-Cookie": f"_mlb15_session={state.router.session_uuid}; Path=/",
+                }
+                self._send_bytes(200, "application/xml;charset=utf-8", xml_body, extra_headers=extra)
                 return
 
             route = state.registry.resolve(clean_path)
