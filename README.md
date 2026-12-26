@@ -33,7 +33,7 @@ Instead of traditional dynamic emulation, the project uses the **[ps3recomp](htt
 ## Stats
 
 > **Current Stage (`0.7.0`): Stage 6 / 6 — Feature-Complete & Native Polish (In Progress)**\
-> Stages 1–5 are complete for offline play; active work focuses on native PC polish and remaining shader/rendering edge cases (online/PSN services remain stubbed).
+> Stages 1–5 are complete; active work focuses on native PC polish and remaining shader/rendering edge cases. Local Online / **Diamond Dynasty** server support is included and started automatically by `MLB15Launcher.exe` (see [docs/ONLINE_SERVER.md](docs/ONLINE_SERVER.md)).
 
 | Stage | Status | Project State |
 | --- | --- | --- |
@@ -132,7 +132,10 @@ Close the game after the capture window to generate reports under `build/profili
 ```text
 â”œâ”€â”€ analysis/             # Loader output, missing NIDs, helper scripts
 â”œâ”€â”€ cmake/                # Build helpers (PortExtensions.cmake)
+â”œâ”€â”€ docs/                 # Technical documentation (ONLINE_SERVER.md)
 â”œâ”€â”€ gamedata/             # Emulated HDD / trophy data
+â”œâ”€â”€ launcher/             # Standalone Win32 GUI launcher (MLB15Launcher.exe)
+â”œâ”€â”€ server/               # Local loopback Online / Diamond Dynasty server (Python 3 stdlib)
 â”œâ”€â”€ tests/                # HLE NID and port-extension tests
 â”œâ”€â”€ CMakeLists.txt        # Native build definition
 â”œâ”€â”€ config.toml           # Project settings (reference)

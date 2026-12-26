@@ -3875,6 +3875,50 @@ class DiamondDynastyAuditFixTests(unittest.TestCase):
                 unl_ids = {s.attrib["id"] for s in unl}
                 self.assertTrue({"0", classic_sid, mkt_st.attrib["stadium_id"]}.issubset(unl_ids))
 
+    def test_watch_pid_endpoint_gating_and_shutdown(self):
+        import subprocess
+        import time
+
+        # 1. Disabled by default (403)
+        with tempfile.TemporaryDirectory() as tmp:
+            httpd, _state = create_server(port=0, profile_dir=tmp, profile_name="watch_off")
+            port = httpd.server_address[1]
+            t = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t.start()
+            try:
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(f"http://127.0.0.1:{port}/_watch_pid?pid=12345", timeout=2)
+                self.assertEqual(ctx.exception.code, 403)
+            finally:
+                httpd.shutdown()
+                httpd.fls_server.shutdown()
+                t.join(timeout=2)
+                httpd.server_close()
+
+        # 2. Enabled with allow_watch_pid=True shuts down cleanly when watched process exits
+        with tempfile.TemporaryDirectory() as tmp:
+            httpd, _state = create_server(port=0, profile_dir=tmp, profile_name="watch_on", allow_watch_pid=True)
+            port = httpd.server_address[1]
+            t = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t.start()
+            proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(0.3)"])
+            try:
+                resp = urllib.request.urlopen(f"http://127.0.0.1:{port}/_watch_pid?pid={proc.pid}", timeout=2)
+                self.assertEqual(resp.status, 200)
+                body = resp.read().decode("ascii")
+                self.assertIn(f"watching {proc.pid}", body)
+                proc.wait(timeout=5)
+                t.join(timeout=5)
+                self.assertFalse(t.is_alive(), "Server should shut down after watched PID exits")
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                if t.is_alive():
+                    httpd.shutdown()
+                    t.join(timeout=2)
+                httpd.fls_server.shutdown()
+                httpd.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

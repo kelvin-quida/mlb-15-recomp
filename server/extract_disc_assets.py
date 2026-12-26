@@ -20,6 +20,8 @@ import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 PROJECT_ROOT = ROOT.parent
 DEFAULT_OUT_DIR = ROOT / "content"
 DEFAULT_CONFIG_INI = PROJECT_ROOT / "build" / "mlb15_config.ini"

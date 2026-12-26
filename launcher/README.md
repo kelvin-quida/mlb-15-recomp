@@ -19,6 +19,20 @@ Copy `MLB15Launcher.exe` next to `MLB15Recomp.exe` (it also finds `build\MLB15Re
 | Extracted folder | Yes | Folder containing `PS3_GAME` (or `PS3_GAME` itself). Needs `PARAM.SFO` (BCUS00236) and `USRDIR\SPECIALWAD*.SDAT`. Passed as `PS3_VFS_ROOT`. |
 | **Decrypted `EBOOT.ELF`** | **Always required** | The recompiled code is loaded from the ELF, so neither the ISO nor the dump's encrypted `EBOOT.BIN` is enough. Auto-detected from `PS3_GAME\USRDIR`, next to the ISO, or `input\EBOOT.ELF`; otherwise browse for it. |
 
+## Built-in Online / Diamond Dynasty Server (Always On)
+
+Online / Diamond Dynasty mode is **enabled automatically by default** with no UI toggle:
+
+- On first launch, if `server\content\live_roster.zip` or `item_data.xml` are missing, the launcher runs `server\extract_disc_assets.py` using your selected ISO or extracted folder (non-fatal if it fails).
+- Server runner lookup order:
+  1. `mlb15_server.exe` (standalone compiled server, if present)
+  2. `server\python\python.exe` (bundled embeddable Python, if present)
+  3. System `python.exe` / `python3.exe` (verified via `--version`, supporting Microsoft Store, python.org, and `py -3`)
+- Starts hidden on `127.0.0.1:10215` (989FLS on `10216`) with `--allow-watch-pid` and passes `--online --server-port=10215` (`MLB15_LOCAL_SERVER=1`) to `MLB15Recomp.exe`.
+- Server stdout/stderr are written to `%APPDATA%\MLB15Launcher\server.log`.
+- Shuts down automatically when `MLB15Recomp.exe` exits (even if you close the launcher mid-game).
+- If neither Python 3 nor the `server\` folder is found, the status card shows a warning and the game falls back cleanly to offline mode.
+
 ## Settings passed to the runtime
 
 Only options the runtime actually reads are exposed: VSync (`D3D12_VSYNC=0`), Unlock FPS (`PS3RECOMP_GCM_FLIP_PACING=unlimited`, disables VSync), internal & window resolution (`PS3RECOMP_RENDER_WIDTH`, `PS3_WINDOW_WIDTH`, `PS3_WINDOW_HEIGHT`), borderless fullscreen (`PS3_FULLSCREEN=1`), anisotropic filtering (`PS3RECOMP_ANISO`). Renderer is Direct3D 12 only.

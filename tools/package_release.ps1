@@ -18,6 +18,9 @@ param(
     [string]$BuildDir = "build",
     [string]$LauncherBuildDir = "build_launcher",
     [string]$DistRoot = "dist",
+    [string]$PythonEmbedVersion = "3.13.3",
+    [string]$PythonEmbedZip = "",
+    [switch]$SkipPythonEmbed,
     [switch]$AllowDirty
 )
 
@@ -104,7 +107,13 @@ try {
         Copy-Item -LiteralPath $launcherExe -Destination $pkgDir -Force
     }
 
-    Copy-Item "recomplauncher.json", "LICENSE", "README.md", "RELEASE_NOTES.md", "THIRD_PARTY_NOTICES.md" $pkgDir -Force
+    Copy-Item "recomplauncher.json", "LICENSE", "RELEASE_NOTES.md", "THIRD_PARTY_NOTICES.md" $pkgDir -Force
+    $releaseReadme = "docs\RELEASE_README.md"
+    if (Test-Path -LiteralPath $releaseReadme) {
+        Copy-Item -LiteralPath $releaseReadme -Destination (Join-Path $pkgDir "README.md") -Force
+    } else {
+        Copy-Item -LiteralPath "README.md" -Destination (Join-Path $pkgDir "README.md") -Force
+    }
 
     $trackedBats = @(& git ls-files "bat/Play_MLB15*.bat" 2>$null)
     if ($LASTEXITCODE -eq 0 -and $trackedBats.Count -gt 0) {
@@ -120,15 +129,45 @@ try {
     }
 
     # Include local online server scripts only (never server/content/ or server/profiles/)
+    $bundledPythonLabel = "none (-SkipPythonEmbed)"
     if (Test-Path -LiteralPath "server") {
         $srvDst = Join-Path $pkgDir "server"
         New-Item -ItemType Directory -Force $srvDst | Out-Null
-        Get-ChildItem -LiteralPath "server" -File -Filter "*.py" | ForEach-Object {
+        Get-ChildItem -LiteralPath "server" -File -Filter "*.py" | Where-Object { $_.Name -notlike "test_*.py" } | ForEach-Object {
             Copy-Item -LiteralPath $_.FullName -Destination $srvDst -Force
         }
         $srvGitIgnore = Join-Path "server" ".gitignore"
         if (Test-Path -LiteralPath $srvGitIgnore) {
             Copy-Item -LiteralPath $srvGitIgnore -Destination $srvDst -Force
+        }
+
+        if (-not $SkipPythonEmbed) {
+            $cacheDir = Join-Path $DistRoot ".cache"
+            $pyZipName = "python-$PythonEmbedVersion-embed-amd64.zip"
+            $pyZipPath = if ($PythonEmbedZip -and (Test-Path -LiteralPath $PythonEmbedZip)) {
+                $PythonEmbedZip
+            } else {
+                Join-Path $cacheDir $pyZipName
+            }
+            if (-not (Test-Path -LiteralPath $pyZipPath)) {
+                New-Item -ItemType Directory -Force $cacheDir | Out-Null
+                $pyUrl = "https://www.python.org/ftp/python/$PythonEmbedVersion/$pyZipName"
+                Write-Host "Downloading official Python embeddable runtime: $pyUrl" -ForegroundColor Cyan
+                [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+                Invoke-WebRequest -Uri $pyUrl -OutFile $pyZipPath -UseBasicParsing
+            }
+            $pyDst = Join-Path $srvDst "python"
+            New-Item -ItemType Directory -Force $pyDst | Out-Null
+            Expand-Archive -LiteralPath $pyZipPath -DestinationPath $pyDst -Force
+            Get-ChildItem -LiteralPath $pyDst -File -Filter "python*._pth" | ForEach-Object {
+                $pthLines = @(Get-Content -LiteralPath $_.FullName)
+                if ($pthLines -notcontains "..") {
+                    $pthLines += ".."
+                    Set-Content -LiteralPath $_.FullName -Value $pthLines -Encoding ascii
+                }
+            }
+            $bundledPythonLabel = "$PythonEmbedVersion-embed-amd64"
+            Write-Host "Bundled Python $PythonEmbedVersion embeddable into server\python\" -ForegroundColor Cyan
         }
     }
     if (Test-Path -LiteralPath "docs\ONLINE_SERVER.md") {
@@ -146,6 +185,7 @@ try {
         "Runtime: ps3recomp @ $($info.SubShort) ($($info.SubFull))"
         "RuntimeBranch: $branchLabel"
         "RuntimeState: $runtimeState"
+        "BundledPython: $bundledPythonLabel"
         "BuiltAtUTC: $((Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ'))"
     )
     Set-Content -LiteralPath (Join-Path $pkgDir "BUILD_INFO.txt") -Value $buildInfo -Encoding utf8

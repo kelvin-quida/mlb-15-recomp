@@ -8,15 +8,22 @@ Example:
 """
 
 import argparse
+import ctypes
 import datetime
 import hashlib
 import json
 import mimetypes
+import os
 import re
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+
+_SERVER_DIR = str(Path(__file__).resolve().parent)
+if _SERVER_DIR not in sys.path:
+    sys.path.insert(0, _SERVER_DIR)
 
 from dd import DEFAULT_STUBS, DEFAULT_TICKETS, LocalProfile, dd_player_xml_for_team, get_logo_bytes_for_team, team_xml_for_id
 from fls import FLSServer
@@ -33,8 +40,48 @@ _TEAM_XML_PATH_RE = re.compile(r"^/arena_teams_data/(\d+)/team\.xml$")
 _PLAYER_XML_PATH_RE = re.compile(r"^(?:/arena_teams_data/(\d+))?/player\.xml$")
 
 
+def _start_pid_watcher(httpd, pid, log_fn=None):
+    """Spawn a daemon thread that shuts down httpd when the given PID exits."""
+    def _watch():
+        if log_fn:
+            log_fn(f"[watch] Monitoring game PID {pid}")
+        if os.name == "nt":
+            synchronize = 0x00100000
+            kernel32 = ctypes.windll.kernel32
+            handle = kernel32.OpenProcess(synchronize, False, int(pid))
+            if handle:
+                try:
+                    while True:
+                        res = kernel32.WaitForSingleObject(handle, 1000)
+                        if res == 0:  # WAIT_OBJECT_0
+                            break
+                        if res == 0xFFFFFFFF:  # WAIT_FAILED
+                            break
+                finally:
+                    kernel32.CloseHandle(handle)
+        else:
+            while True:
+                try:
+                    os.kill(int(pid), 0)
+                except ProcessLookupError:
+                    break
+                except PermissionError:
+                    pass
+                time.sleep(1.0)
+        if log_fn:
+            log_fn(f"[watch] Game PID {pid} exited; shutting down local server.")
+        try:
+            httpd.shutdown()
+        except Exception:
+            pass
+
+    t = threading.Thread(target=_watch, name=f"pid-watch-{pid}", daemon=True)
+    t.start()
+    return t
+
+
 class ServerState:
-    def __init__(self, *, profile, rosters, registry, router, fls_server=None, verbose=False, log_fp=None):
+    def __init__(self, *, profile, rosters, registry, router, fls_server=None, verbose=False, log_fp=None, allow_watch_pid=False):
         self.profile = profile
         self.rosters = rosters
         self.registry = registry
@@ -42,6 +89,9 @@ class ServerState:
         self.fls_server = fls_server
         self.verbose = verbose
         self.log_fp = log_fp
+        self.allow_watch_pid = bool(allow_watch_pid)
+        self.httpd = None
+        self.watched_pid = None
         self.lock = threading.Lock()
         self.request_count = 0
         self.unhandled_routes = []
@@ -111,6 +161,25 @@ def make_handler(state):
                     "fls_hellos": state.fls_server.hello_count if state.fls_server else 0,
                 }).encode("utf-8")
                 self._send_bytes(200, "application/json;charset=utf-8", payload)
+                return
+
+            # Game-PID auto-shutdown watchdog (opt-in via --allow-watch-pid)
+            if clean_path == "/_watch_pid" and self.command == "GET":
+                if not state.allow_watch_pid:
+                    self._send_bytes(403, "text/plain", b"disabled")
+                    return
+                raw_pid = str(params.get("pid", "")).strip()
+                if not raw_pid.isdigit() or int(raw_pid) <= 0:
+                    self._send_bytes(400, "text/plain", b"invalid pid")
+                    return
+                pid = int(raw_pid)
+                with state.lock:
+                    should_start = (state.watched_pid is None and state.httpd is not None)
+                    if should_start:
+                        state.watched_pid = pid
+                if should_start:
+                    _start_pid_watcher(state.httpd, pid, log_fn=state.log)
+                self._send_bytes(200, "text/plain", f"watching {pid}\n".encode("ascii"))
                 return
 
             # Static local content/roster serving
@@ -253,6 +322,7 @@ def create_server(
     roster_source=None,
     verbose=False,
     log_fp=None,
+    allow_watch_pid=False,
 ):
     rosters = RosterStore(roster_source)
     profile = LocalProfile.from_name(
@@ -278,7 +348,9 @@ def create_server(
     state = ServerState(
         profile=profile, rosters=rosters, registry=registry,
         router=router, fls_server=fls_server, verbose=verbose, log_fp=log_fp,
+        allow_watch_pid=allow_watch_pid,
     )
+    state.httpd = httpd
     router.log = state.log
     fls_server.log = state.log
     fls_server.start()
@@ -300,6 +372,7 @@ def main(argv=None):
     parser.add_argument("--roster-source", default=None, help="Optional folder with local roster/content files")
     parser.add_argument("--log-file", default=None, help="Optional log file path")
     parser.add_argument("--verbose", action="store_true", help="Log request parameter names and file keys")
+    parser.add_argument("--allow-watch-pid", action="store_true", help="Enable GET /_watch_pid?pid=<pid> auto-shutdown when the game exits")
     args = parser.parse_args(argv)
 
     services_xml = args.services_xml
@@ -331,6 +404,7 @@ def main(argv=None):
             roster_source=roster_source,
             verbose=args.verbose,
             log_fp=log_fp,
+            allow_watch_pid=args.allow_watch_pid,
         )
         state.log(
             f"[mlb15] Listening on http://127.0.0.1:{httpd.server_address[1]} "

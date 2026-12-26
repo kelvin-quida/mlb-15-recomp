@@ -1,3 +1,37 @@
+# MLB 15 Recomp 0.9.0
+
+## Play Diamond Dynasty locally — no Sony servers needed
+
+Diamond Dynasty is now playable solo on your PC using a built-in local server (`127.0.0.1`). Your Stubs, squads, card inventory, packs, Play vs CPU matchups against all 30 MLB teams (with difficulty-weighted postgame card picks), and Extra Innings CPU games are saved persistently on disk. On first launch, the game automatically extracts 1,297 real 2015 MLB players, item metadata, and service definitions directly from your own game disc.
+
+## Just click Play — zero setup or extra software required
+
+`MLB15Launcher.exe` now enables Online / Diamond Dynasty **automatically by default** with no toggles or manual steps. The Windows release bundles the official embeddable **Python 3.13** runtime (`server\python\`), so players do not need to install Python or any extra packages. The local server runs silently in the background and shuts down automatically when you close the game.
+
+## Create your Dynasty Player, equip gear, and unlock all 66 stadiums
+
+You can now create and customize your Dynasty Player (appearances, pitch repertoire, animations, and training) and equip 68 real equipment items and 27 sponsorships with working attribute bonuses. Custom team uniforms and logos (with automatic defaults) are saved across sessions, and all 66 real MLB, Classic, and Minor League stadiums can be unlocked via the Stadium Shop or Marketplace.
+
+## Collect all 30 official MLB 15 Legends & trade on the Marketplace
+
+Team Collections now reward each franchise's official MLB 15 Legend — including Brooks Robinson, Ted Williams, Yogi Berra, Mike Schmidt, Nolan Ryan, Al Kaline, and more — along with a **+5% postgame Stubs bonus** for each completed collection. The Marketplace supports rarity and Legend filtering, instant Buy/Sell, and automatic offline order fills so custom Buy and Sell orders complete naturally in solo play.
+
+## Track real 2015 stats, daily login rewards, and pitcher energy
+
+Individual 2015 player stats accumulate from real boxscores, paired with complete game summaries (linescore, winning/losing pitchers, Player of the Game) and game history. The update also adds the 9-day daily login stamp cycle (1 free card per day plus a Standard Pack on day 9), reward notifications, 16 achievements with Stubs rewards, and pitcher rotation stamina that recovers between games.
+
+## Dedicated How-to-Run guide included in the release
+
+The Windows release archive now ships with a dedicated end-user `README.md` covering system requirements, step-by-step launcher setup, controller and keyboard mappings, save locations, and troubleshooting.
+
+## Windows download
+
+Download **MLB15Recomp-0.9.0-win64.zip** from the release assets. It includes `MLB15Recomp.exe`, `MLB15Launcher.exe`, the local Diamond Dynasty server with bundled Python 3.13 runtime, the end-user `README.md`, `bat\` scripts, and `recomplauncher.json`.
+
+Runtime: `ps3recomp @ 2e5c9167`.
+
+---
+
 # MLB 15 Recomp 0.8.1
 
 - Added the MLB 15 icon to the Windows launcher and game executable. The icon is embedded in both files at build time and appears in File Explorer.

@@ -27,6 +27,8 @@
 #include <algorithm>
 using std::max;
 using std::min;
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
 #include <windowsx.h>
 #include <shellapi.h>
@@ -117,6 +119,12 @@ struct State {
     std::wstring runtimeExe;
     std::wstring runtimeDir;
     std::wstring runtimeVersion;
+    std::wstring serverDir;
+    std::wstring serverRunner;
+    std::wstring serverRunnerArgs;
+    bool serverRunnerIsExe = false;
+    bool serverRunnerProbed = false;
+    std::wstring probedServerDir;
     bool isIso = false;
     std::wstring dumpRoot;  // normalized root (folder mode)
     std::wstring elf;       // resolved EBOOT.ELF
@@ -126,6 +134,7 @@ struct State {
 
     // runtime
     bool running = false;
+    HANDLE serverProc = nullptr;
     DWORD startTick = 0;
     std::wstring message;
     Level messageLevel = L_OK;
@@ -225,6 +234,7 @@ static std::wstring SettingsDir() {
 }
 static std::wstring SettingsFile() { return Join(SettingsDir(), L"launcher.ini"); }
 static std::wstring LogFile() { return Join(SettingsDir(), L"last_run.log"); }
+static std::wstring ServerLogFile() { return Join(SettingsDir(), L"server.log"); }
 static std::wstring PreparedDir() {
     std::wstring d = Join(SettingsDir(), L"prepared");
     CreateDirectoryW(d.c_str(), nullptr);
@@ -437,6 +447,255 @@ static bool IsEncryptedDumpFolder(const std::wstring& usrdir) {
     return false;
 }
 
+static const uint16_t kDefaultServerPort = 10215;
+
+static bool IsLocalServerListening(uint16_t port = kDefaultServerPort) {
+    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == INVALID_SOCKET) return false;
+    u_long nonblock = 1;
+    ioctlsocket(s, FIONBIO, &nonblock);
+    sockaddr_in addr = {};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    int r = connect(s, (sockaddr*)&addr, sizeof(addr));
+    bool ok = false;
+    if (r == 0) {
+        ok = true;
+    } else if (WSAGetLastError() == WSAEWOULDBLOCK) {
+        fd_set wfds;
+        FD_ZERO(&wfds);
+        FD_SET(s, &wfds);
+        timeval tv = {0, 150000};
+        if (select(0, nullptr, &wfds, nullptr, &tv) > 0) {
+            int err = 0;
+            int len = sizeof(err);
+            if (getsockopt(s, SOL_SOCKET, SO_ERROR, (char*)&err, &len) == 0 && err == 0) ok = true;
+        }
+    }
+    closesocket(s);
+    return ok;
+}
+
+static void NotifyServerWatchPid(uint16_t port, DWORD pid) {
+    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == INVALID_SOCKET) return;
+    DWORD timeoutMs = 500;
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char*)&timeoutMs, sizeof(timeoutMs));
+    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (const char*)&timeoutMs, sizeof(timeoutMs));
+    sockaddr_in addr = {};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (connect(s, (sockaddr*)&addr, sizeof(addr)) == 0) {
+        std::string req = "GET /_watch_pid?pid=" + std::to_string(pid) +
+                          " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+        send(s, req.data(), (int)req.size(), 0);
+        char buf[128];
+        recv(s, buf, sizeof(buf), 0);
+    }
+    closesocket(s);
+}
+
+static void StopOwnedServer() {
+    if (!g.serverProc) return;
+    if (WaitForSingleObject(g.serverProc, 0) == WAIT_TIMEOUT) {
+        TerminateProcess(g.serverProc, 0);
+        WaitForSingleObject(g.serverProc, 1000);
+    }
+    CloseHandle(g.serverProc);
+    g.serverProc = nullptr;
+}
+
+static bool ProbePythonRunner(const std::wstring& exe, const std::wstring& extraArgs) {
+    SECURITY_ATTRIBUTES sa = {sizeof(sa), nullptr, TRUE};
+    HANDLE nul = CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
+                             OPEN_EXISTING, 0, nullptr);
+    if (nul == INVALID_HANDLE_VALUE) return false;
+    std::wstring cmd = L"\"" + exe + L"\"";
+    if (!extraArgs.empty()) cmd += L" " + extraArgs;
+    cmd += L" --version";
+    std::vector<wchar_t> buf(cmd.begin(), cmd.end());
+    buf.push_back(0);
+    STARTUPINFOW si = {sizeof(si)};
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = nul;
+    si.hStdOutput = nul;
+    si.hStdError = nul;
+    PROCESS_INFORMATION pi = {};
+    BOOL ok = CreateProcessW(nullptr, buf.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+    CloseHandle(nul);
+    if (!ok) return false;
+    CloseHandle(pi.hThread);
+    DWORD wait = WaitForSingleObject(pi.hProcess, 2000);
+    DWORD code = 1;
+    if (wait == WAIT_OBJECT_0) {
+        GetExitCodeProcess(pi.hProcess, &code);
+    } else {
+        TerminateProcess(pi.hProcess, 1);
+    }
+    CloseHandle(pi.hProcess);
+    return (wait == WAIT_OBJECT_0 && code == 0);
+}
+
+static void FindServerLayout() {
+    wchar_t self[MAX_PATH * 2];
+    GetModuleFileNameW(nullptr, self, (DWORD)_countof(self));
+    std::wstring selfDir = DirOf(self);
+
+    std::wstring foundDir;
+    std::vector<std::wstring> dirCands;
+    if (!g.runtimeDir.empty()) {
+        dirCands.push_back(Join(g.runtimeDir, L"server"));
+        dirCands.push_back(Join(DirOf(g.runtimeDir), L"server"));
+    }
+    dirCands.push_back(Join(selfDir, L"server"));
+    dirCands.push_back(Join(DirOf(selfDir), L"server"));
+    for (auto& d : dirCands) {
+        if (FileExists(Join(d, L"server.py")) || FileExists(Join(d, L"mlb15_server.exe"))) {
+            foundDir = Absolute(d);
+            break;
+        }
+    }
+    g.serverDir = foundDir;
+
+    if (g.serverRunnerProbed && g.probedServerDir == g.serverDir && !g.serverRunner.empty()) return;
+
+    g.serverRunner.clear();
+    g.serverRunnerArgs.clear();
+    g.serverRunnerIsExe = false;
+    g.serverRunnerProbed = true;
+    g.probedServerDir = g.serverDir;
+
+    // 1. Standalone compiled server binary
+    std::vector<std::wstring> exeCands;
+    if (!g.serverDir.empty()) exeCands.push_back(Join(g.serverDir, L"mlb15_server.exe"));
+    if (!g.runtimeDir.empty()) exeCands.push_back(Join(g.runtimeDir, L"mlb15_server.exe"));
+    exeCands.push_back(Join(selfDir, L"mlb15_server.exe"));
+    for (auto& e : exeCands) {
+        if (FileExists(e)) {
+            g.serverRunner = Absolute(e);
+            g.serverRunnerIsExe = true;
+            return;
+        }
+    }
+
+    if (g.serverDir.empty() || !FileExists(Join(g.serverDir, L"server.py"))) return;
+
+    // 2. Bundled embeddable Python under server\python\python.exe
+    std::wstring bundledPy = Join(g.serverDir, L"python\\python.exe");
+    if (FileExists(bundledPy)) {
+        g.serverRunner = Absolute(bundledPy);
+        return;
+    }
+
+    // 3. System python.exe (verified via --version so MSIX Store Python works and uninstalled aliases fail cleanly)
+    wchar_t buf[MAX_PATH * 2];
+    if (SearchPathW(nullptr, L"python.exe", nullptr, (DWORD)_countof(buf), buf, nullptr) &&
+        ProbePythonRunner(buf, L"")) {
+        g.serverRunner = buf;
+        return;
+    }
+
+    // 4. System python3.exe
+    if (SearchPathW(nullptr, L"python3.exe", nullptr, (DWORD)_countof(buf), buf, nullptr) &&
+        ProbePythonRunner(buf, L"")) {
+        g.serverRunner = buf;
+        return;
+    }
+
+    // 5. Windows Python launcher (py -3)
+    if (SearchPathW(nullptr, L"py.exe", nullptr, (DWORD)_countof(buf), buf, nullptr) &&
+        ProbePythonRunner(buf, L"-3")) {
+        g.serverRunner = buf;
+        g.serverRunnerArgs = L"-3";
+    }
+}
+
+static bool EnsureLocalServerStarted(bool& launchedByUs) {
+    launchedByUs = false;
+    if (IsLocalServerListening(kDefaultServerPort)) return true;
+    if (g.serverRunner.empty()) return false;
+
+    std::wstring workDir = !g.serverDir.empty() ? DirOf(g.serverDir) : g.runtimeDir;
+    if (workDir.empty()) workDir = g.serverDir;
+
+    // Open server.log for stdout/stderr (reset per launch session)
+    SECURITY_ATTRIBUTES sa = {sizeof(sa), nullptr, TRUE};
+    HANDLE log = CreateFileW(ServerLogFile().c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
+                             CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    HANDLE nul = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, nullptr);
+
+    // First-run automatic disc asset extraction (non-fatal if it fails)
+    if (!g.serverRunnerIsExe && !g.serverDir.empty()) {
+        std::wstring extractPy = Join(g.serverDir, L"extract_disc_assets.py");
+        std::wstring contentDir = Join(g.serverDir, L"content");
+        bool needExtract = !FileExists(Join(contentDir, L"live_roster.zip")) ||
+                           !FileExists(Join(contentDir, L"item_data.xml"));
+        if (FileExists(extractPy) && needExtract && !g.source.empty()) {
+            std::wstring ecmd = L"\"" + g.serverRunner + L"\"";
+            if (!g.serverRunnerArgs.empty()) ecmd += L" " + g.serverRunnerArgs;
+            ecmd += L" -B \"" + extractPy + L"\" --out \"" + contentDir + L"\"";
+            if (g.isIso) {
+                ecmd += L" --iso \"" + Absolute(g.source) + L"\"";
+                if (!g.dkey.empty()) ecmd += L" --dkey \"" + g.dkey + L"\"";
+            } else if (!g.dumpRoot.empty()) {
+                ecmd += L" --dump \"" + Absolute(g.dumpRoot) + L"\"";
+            }
+            std::vector<wchar_t> ebuf(ecmd.begin(), ecmd.end());
+            ebuf.push_back(0);
+            STARTUPINFOW esi = {sizeof(esi)};
+            esi.dwFlags = STARTF_USESTDHANDLES;
+            esi.hStdInput = nul;
+            esi.hStdOutput = log;
+            esi.hStdError = log;
+            PROCESS_INFORMATION epi = {};
+            if (CreateProcessW(nullptr, ebuf.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr,
+                               workDir.empty() ? nullptr : workDir.c_str(), &esi, &epi)) {
+                WaitForSingleObject(epi.hProcess, 30000);
+                CloseHandle(epi.hThread);
+                CloseHandle(epi.hProcess);
+            }
+        }
+    }
+
+    // Start local DD server in background
+    std::wstring scmd = L"\"" + g.serverRunner + L"\"";
+    if (!g.serverRunnerIsExe) {
+        if (!g.serverRunnerArgs.empty()) scmd += L" " + g.serverRunnerArgs;
+        scmd += L" -B \"" + Join(g.serverDir, L"server.py") + L"\"";
+    }
+    scmd += L" --port " + std::to_wstring(kDefaultServerPort) + L" --profile player --allow-watch-pid";
+    std::vector<wchar_t> sbuf(scmd.begin(), scmd.end());
+    sbuf.push_back(0);
+
+    STARTUPINFOW ssi = {sizeof(ssi)};
+    ssi.dwFlags = STARTF_USESTDHANDLES;
+    ssi.hStdInput = nul;
+    ssi.hStdOutput = log;
+    ssi.hStdError = log;
+    PROCESS_INFORMATION spi = {};
+    BOOL started = CreateProcessW(nullptr, sbuf.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr,
+                                  workDir.empty() ? nullptr : workDir.c_str(), &ssi, &spi);
+    if (log != INVALID_HANDLE_VALUE) CloseHandle(log);
+    if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
+    if (!started) return false;
+
+    CloseHandle(spi.hThread);
+    for (int i = 0; i < 40; i++) {
+        if (IsLocalServerListening(kDefaultServerPort)) {
+            g.serverProc = spi.hProcess;
+            launchedByUs = true;
+            return true;
+        }
+        if (WaitForSingleObject(spi.hProcess, 0) != WAIT_TIMEOUT) break;
+        Sleep(100);
+    }
+    if (WaitForSingleObject(spi.hProcess, 0) == WAIT_TIMEOUT) TerminateProcess(spi.hProcess, 0);
+    CloseHandle(spi.hProcess);
+    return false;
+}
+
 static void Validate() {
     g.checks.clear();
     g.isIso = false;
@@ -553,6 +812,14 @@ static void Validate() {
         else
             add(L_FAIL, L"That file is not a valid ELF executable.");
     }
+
+    FindServerLayout();
+    if (IsLocalServerListening(kDefaultServerPort))
+        add(L_OK, L"Online / Diamond Dynasty: Server already running (127.0.0.1:10215).");
+    else if (!g.serverRunner.empty())
+        add(L_OK, L"Online / Diamond Dynasty: Ready (starts automatically).");
+    else
+        add(L_WARN, L"Online / Diamond Dynasty: Offline only (Python 3 or server folder not found).");
 
     g.ready = true;
     for (auto& c : g.checks)
@@ -682,6 +949,9 @@ static void Launch() {
         env.erase(Lower(k));
         names.erase(Lower(k));
     };
+    bool launchedServer = false;
+    bool onlineReady = EnsureLocalServerStarted(launchedServer);
+
     if (g.isIso) {
         setv(L"PS3_ISO_PATH", Absolute(g.source));
         delv(L"PS3_VFS_ROOT");
@@ -689,6 +959,13 @@ static void Launch() {
     } else {
         setv(L"PS3_VFS_ROOT", Absolute(g.dumpRoot));
         delv(L"PS3_ISO_PATH");
+    }
+    if (onlineReady) {
+        setv(L"MLB15_LOCAL_SERVER", L"1");
+        setv(L"MLB15_SERVER_HOST", L"127.0.0.1");
+        setv(L"MLB15_SERVER_PORT", std::to_wstring(kDefaultServerPort));
+    } else {
+        delv(L"MLB15_LOCAL_SERVER");
     }
     setv(L"PS3RECOMP_GCM_FLIP_PACING", g.unlockFps ? L"unlimited" : L"adaptive");
     if (g.vsync && !g.unlockFps) delv(L"D3D12_VSYNC");
@@ -721,6 +998,7 @@ static void Launch() {
     si.hStdError = log;
     PROCESS_INFORMATION pi = {};
     std::wstring cmd = L"\"" + g.runtimeExe + L"\" \"" + g.elf + L"\"";
+    if (onlineReady) cmd += L" --online --server-port=" + std::to_wstring(kDefaultServerPort);
     std::vector<wchar_t> cmdBuf(cmd.begin(), cmd.end());
     cmdBuf.push_back(0);
 
@@ -731,14 +1009,17 @@ static void Launch() {
     if (log != INVALID_HANDLE_VALUE) CloseHandle(log);
     if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
     if (!ok) {
+        if (launchedServer) StopOwnedServer();
         SetMessage(L_FAIL, L"Failed to start the game: " + SysError(err));
         return;
     }
+    if (launchedServer) NotifyServerWatchPid(kDefaultServerPort, pi.dwProcessId);
     CloseHandle(pi.hThread);
     g.running = true;
     g.haveLog = true;
     g.startTick = GetTickCount();
-    SetMessage(L_OK, L"Game is running. You can close this launcher.");
+    SetMessage(L_OK, onlineReady ? L"Game is running (Online / DD active). You can close this launcher."
+                                 : L"Game is running (offline mode). You can close this launcher.");
     HANDLE t = CreateThread(nullptr, 0, WaitThread, pi.hProcess, 0, nullptr);
     if (t) CloseHandle(t);
 }
@@ -841,6 +1122,7 @@ static void OnExtractDone(DWORD code) {
 
 static void OnGameExit(DWORD code) {
     g.running = false;
+    StopOwnedServer();
     DWORD secs = (GetTickCount() - g.startTick) / 1000;
     if (code == 0) {
         SetMessage(L_OK, L"Game closed.");
@@ -1051,7 +1333,7 @@ static void PaintSettings(Graphics& gr) {
     Button(gr, RectF(m + lw - 18 - 80, cy, 80, 32), L"Browse\u2026", ID_ELF);
 
     // Status
-    RectF c2(m, c1.GetBottom() + 12, lw, 44 + 24 * 5 + 50);
+    RectF c2(m, c1.GetBottom() + 12, lw, 44 + 22 * 6 + 48);
     Card(gr, c2, L"INSTALLATION STATUS");
     {
         const wchar_t* label = g.ready ? L"Ready" : L"Not ready";
@@ -1062,15 +1344,15 @@ static void PaintSettings(Graphics& gr) {
         Text(gr, label, badge, 12, col, true, StringAlignmentCenter, false, false, StringAlignmentCenter);
     }
     float ly = c2.Y + 44;
-    int shown = (int)min<size_t>(g.checks.size(), 5);
+    int shown = (int)min<size_t>(g.checks.size(), 6);
     for (int i = 0; i < shown; i++) {
         const Check& c = g.checks[i];
         Color col = c.level == L_OK ? cOk : c.level == L_WARN ? cWarn : cFail;
         SolidBrush db(col);
         gr.FillEllipse(&db, m + 20, ly + 6, 9.0f, 9.0f);
-        Text(gr, c.text, RectF(m + 38, ly, lw - 56, 22), 12.5f, c.level == L_FAIL ? cText : cMuted, false,
+        Text(gr, c.text, RectF(m + 38, ly, lw - 56, 20), 12.5f, c.level == L_FAIL ? cText : cMuted, false,
              StringAlignmentNear, c.level != L_FAIL && c.text.size() > 60, false, StringAlignmentCenter);
-        ly += 24;
+        ly += 22;
     }
 
     if (!g.message.empty() && g.messageInSettings) {
@@ -1346,6 +1628,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         case WM_DESTROY:
             SaveSettings();
+            if (!g.running) StopOwnedServer();
             PostQuitMessage(0);
             return 0;
     }
@@ -1361,6 +1644,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int show) {
     }
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    WSADATA wsa = {};
+    WSAStartup(MAKEWORD(2, 2), &wsa);
     GdiplusStartupInput gsi;
     ULONG_PTR token;
     GdiplusStartup(&token, &gsi, nullptr);
@@ -1418,6 +1703,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int show) {
         DispatchMessageW(&m);
     }
     GdiplusShutdown(token);
+    WSACleanup();
     if (mutex) CloseHandle(mutex);
     return (int)m.wParam;
 }

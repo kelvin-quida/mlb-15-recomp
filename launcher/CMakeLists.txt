@@ -13,7 +13,7 @@ set_source_files_properties(../app.rc PROPERTIES OBJECT_DEPENDS "${CMAKE_CURRENT
 add_executable(MLB15Launcher WIN32 main.cpp launcher.rc ../app.rc ../iso_vfs.c)
 target_include_directories(MLB15Launcher PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/..")
 target_compile_definitions(MLB15Launcher PRIVATE UNICODE _UNICODE WINVER=0x0A00 _WIN32_WINNT=0x0A00)
-target_link_libraries(MLB15Launcher PRIVATE gdiplus ole32 shell32 shlwapi dwmapi bcrypt user32 gdi32 advapi32)
+target_link_libraries(MLB15Launcher PRIVATE gdiplus ole32 shell32 shlwapi dwmapi bcrypt ws2_32 user32 gdi32 advapi32)
 if(MSVC)
     target_compile_options(MLB15Launcher PRIVATE /W3 /utf-8)
 endif()
