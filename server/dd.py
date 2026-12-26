@@ -1043,6 +1043,27 @@ def _now_iso():
     return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+_PITCHER_ENERGY_KEYS = (
+    "sp_slot_1", "sp_slot_2", "sp_slot_3", "sp_slot_4", "sp_slot_5",
+    "releiver_slot_1", "releiver_slot_2", "releiver_slot_3", "releiver_slot_4",
+    "releiver_slot_5", "releiver_slot_6", "releiver_slot_7",
+    "closer_slot_1",
+)
+
+
+def default_daily_login():
+    return {
+        "last_claim_date": "",
+        "stamps": 0,
+        "total_claims": 0,
+        "first_login_claimed": False,
+    }
+
+
+def default_pitcher_rotation_energy():
+    return {k: 100 for k in _PITCHER_ENERGY_KEYS}
+
+
 def _new_profile_data(online_id="PS3Player", stubs=DEFAULT_STUBS, tickets=DEFAULT_TICKETS, roster_players=None):
     cards = None
     squad = None
@@ -1106,6 +1127,9 @@ def _new_profile_data(online_id="PS3Player", stubs=DEFAULT_STUBS, tickets=DEFAUL
         "market_completed": [],
         "next_order_id": 1,
         "market_has_new_completed": False,
+        "daily_login": default_daily_login(),
+        "pending_rewards": [],
+        "pitcher_rotation_energy": default_pitcher_rotation_energy(),
         "last_login": _now_iso(),
     }
 
@@ -1274,10 +1298,34 @@ class LocalProfile:
             ("market_completed", []),
             ("next_order_id", 1),
             ("market_has_new_completed", False),
+            ("daily_login", default_daily_login()),
+            ("pending_rewards", []),
+            ("pitcher_rotation_energy", default_pitcher_rotation_energy()),
         ):
             if k not in self.data:
                 self.data[k] = copy.deepcopy(default)
                 changed = True
+        dl = self.data.get("daily_login")
+        if not isinstance(dl, dict):
+            self.data["daily_login"] = default_daily_login()
+            changed = True
+        else:
+            for dk, dv in default_daily_login().items():
+                if dk not in dl:
+                    dl[dk] = dv
+                    changed = True
+        if not isinstance(self.data.get("pending_rewards"), list):
+            self.data["pending_rewards"] = []
+            changed = True
+        pe = self.data.get("pitcher_rotation_energy")
+        if not isinstance(pe, dict):
+            self.data["pitcher_rotation_energy"] = default_pitcher_rotation_energy()
+            changed = True
+        else:
+            for pk in _PITCHER_ENERGY_KEYS:
+                if pk not in pe:
+                    pe[pk] = 100
+                    changed = True
         # Upgrade exact legacy default HSV (degree/pct scale) to PS3 0..255 byte scale.
         team = self.data.get("team")
         if isinstance(team, dict) and (
@@ -1967,6 +2015,18 @@ class LocalProfile:
             entry["settled"] = True
             if pending_entry is not None:
                 pending_entry["settled"] = True
+
+        energy_provided = update_pitcher_rotation_energy(self, params, save=False)
+        if not energy_provided and settle and not already_settled:
+            pe = self.data.setdefault("pitcher_rotation_energy", default_pitcher_rotation_energy())
+            recovered = False
+            for pk in _PITCHER_ENERGY_KEYS:
+                cur_e = max(0, min(100, bounded_int(pe.get(pk, 100), 100, minimum=0, maximum=100)))
+                if cur_e < 100:
+                    pe[pk] = min(100, cur_e + 20)
+                    recovered = True
+            if recovered:
+                _sync_squad_pitcher_energy(self)
 
         self.save()
         return entry
@@ -2784,10 +2844,17 @@ def arena_players_xml(profile, roster_players=None):
         else:
             _select(cid, is_active=False, rwodh_pos=-1, rwodh_ord=-1, role=0)
 
+    pe = profile.data.get("pitcher_rotation_energy") or {}
+
     # 3. Starting rotation (5 active SP, pitching_role=1, pitching_position=0..4)
     for idx, cid in enumerate(squad.get("starters", [])[:5]):
+        sp_card = inv.get(str(cid))
+        if sp_card is not None:
+            sp_card = dict(sp_card)
+            sp_card["energy"] = max(0, min(100, bounded_int(pe.get(f"sp_slot_{idx + 1}", sp_card.get("energy", 100)), 100, minimum=0, maximum=100)))
         _select(
             cid,
+            card=sp_card,
             is_active=True,
             rwodh_pos=-1,
             rwodh_ord=-1,
@@ -2799,8 +2866,14 @@ def arena_players_xml(profile, roster_players=None):
     # 4. Bullpen (7 active RP/CP mapped strictly inside func_00729708 bounds)
     for idx, cid in enumerate(squad.get("relief", [])[:7]):
         p_role, p_pos = _RELIEF_SLOT_MAP[idx]
+        rp_card = inv.get(str(cid))
+        if rp_card is not None:
+            rp_card = dict(rp_card)
+            e_key = "closer_slot_1" if idx == 6 else f"releiver_slot_{idx + 1}"
+            rp_card["energy"] = max(0, min(100, bounded_int(pe.get(e_key, rp_card.get("energy", 100)), 100, minimum=0, maximum=100)))
         _select(
             cid,
+            card=rp_card,
             is_active=True,
             rwodh_pos=-1,
             rwodh_ord=-1,
@@ -7028,7 +7101,7 @@ def handle_dd_route(route, profile, params, files, catalog_items=None, roster_pl
         return elem("items", {"count": len(pulled)}, cards_xml)
 
     if route == "inventory.check_for_rewards":
-        return elem("items", {"count": 0})
+        return check_for_rewards_xml(profile)
 
     if route == "items.total_pages":
         per_page = max(1, min(200, bounded_int(params.get("per_page", 20), 20, minimum=1)))
@@ -7204,7 +7277,197 @@ def handle_dd_route(route, profile, params, files, catalog_items=None, roster_pl
     if route in ("team.vcount", "location.vcount"):
         return elem(route.split(".")[0], {"vcount": 1})
 
+    if route == "pitcher_rotation_energy.update":
+        update_pitcher_rotation_energy(profile, params)
+        return pitcher_rotation_energy_xml(profile)
+
     if route.startswith("pitcher_rotation_energy."):
-        return elem("energy", {"count": 0})
+        return pitcher_rotation_energy_xml(profile)
 
     return None
+
+
+# ---------------------------------------------------------------------------
+# Step 4: Daily Login Reward, Pending Rewards & Pitcher Rotation Energy
+# ---------------------------------------------------------------------------
+
+def _grant_standard_pack(profile, pack_id=10081):
+    meta = SHOP_PACK_BY_ID.get(pack_id, SHOP_PACK_BY_ID[10081])
+    packs = profile.data.setdefault("packs", [])
+    existing = next((p for p in packs if int(p.get("id", 0)) == pack_id), None)
+    if existing is not None:
+        existing["quantity"] = int(existing.get("quantity", 0)) + 1
+    else:
+        packs.append({
+            "id": meta["id"],
+            "item_id": meta["id"],
+            "type_id": 4,
+            "name": meta["name"],
+            "type": 1,
+            "quantity": 1,
+            "cost": int(meta["cost"]),
+            "price": int(meta["cost"]),
+            "texture_name": meta["texture_name"],
+            "description": meta["description"],
+        })
+    return {
+        "id": meta["id"],
+        "item_id": meta["id"],
+        "type_id": 4,
+        "name": meta["name"],
+        "description": meta["description"],
+        "texture_name": meta["texture_name"],
+        "rarity_id": 2,
+        "quantity": 1,
+        "team_id": 30,
+        "can_sell": "true",
+    }
+
+
+def check_daily_login_xml(profile, roster_players=None, catalog_items=None, today_str=None):
+    """Build mlb_login.check_daily response (func_001EF4F8 / DailyLogin_HasRewards)."""
+    today = today_str or datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
+    dl = profile.data.setdefault("daily_login", default_daily_login())
+    if dl.get("last_claim_date") == today:
+        stamps = max(0, min(9, int(dl.get("stamps", 0))))
+        return (
+            elem("login_data", {
+                "is_first_login": "false",
+                "is_daily_login": "false",
+                "stamps": stamps,
+                "stamp_count": stamps,
+                "consecutive_days": stamps,
+                "daily_logins": stamps,
+                "login_count": int(dl.get("total_claims", 0)),
+                "streak": stamps,
+                "max_stamps": 9,
+            })
+            + elem("items", {"count": 0})
+        )
+
+    stamps = (max(0, int(dl.get("stamps", 0))) % 9) + 1
+    dl["stamps"] = stamps
+    dl["last_claim_date"] = today
+    dl["total_claims"] = int(dl.get("total_claims", 0)) + 1
+    dl["first_login_claimed"] = True
+
+    if roster_players:
+        card = _roll_real_pack_cards(roster_players, mode="standard", count=1)[0]
+    else:
+        next_id = int(profile.data.get("next_item_id", 5000))
+        card = default_pack_pool(next_id, mode="standard", count=1)[0]
+        profile.data["next_item_id"] = next_id + 1
+    profile._add_card_to_inventory(card)
+    reward_nodes = [_player_xml(card, "item", _pack_item_reveal_attrs(card))]
+
+    if stamps == 9:
+        pack_entry = _grant_standard_pack(profile, 10081)
+        pack_attrs = _pack_item_attrs(pack_entry)
+        pack_attrs["team_id"] = 30
+        pack_attrs["rarity_id"] = 2
+        reward_nodes.append(elem("item", pack_attrs))
+
+    profile.save()
+    return (
+        elem("login_data", {
+            "is_first_login": "false",
+            "is_daily_login": "true",
+            "stamps": stamps,
+            "stamp_count": stamps,
+            "consecutive_days": stamps,
+            "daily_logins": stamps,
+            "login_count": int(dl["total_claims"]),
+            "streak": stamps,
+            "max_stamps": 9,
+        })
+        + elem("items", {"count": len(reward_nodes)}, "".join(reward_nodes))
+    )
+
+
+def check_for_rewards_xml(profile):
+    """Drain profile.data['pending_rewards'] for inventory.check_for_rewards (func_001F9100)."""
+    pending = profile.data.get("pending_rewards")
+    if not isinstance(pending, list) or not pending:
+        return elem("items", {"count": 0})
+    nodes = []
+    for entry in pending:
+        if not isinstance(entry, dict):
+            continue
+        etype = int(entry.get("type_id", 0))
+        already_granted = bool(entry.get("granted", False))
+        if etype == 0:
+            if not already_granted:
+                profile._add_card_to_inventory(entry)
+            nodes.append(_player_xml(entry, "item", _pack_item_reveal_attrs(entry)))
+        elif etype in (1, 2, 3):
+            if not already_granted:
+                owned_items = profile.data.setdefault("items", {})
+                iid_s = str(int(entry.get("id", entry.get("item_id", 0))))
+                if iid_s in owned_items:
+                    owned_items[iid_s]["quantity"] = int(owned_items[iid_s].get("quantity", 1)) + int(entry.get("quantity", 1))
+                else:
+                    stored = copy.copy(entry)
+                    stored["quantity"] = int(entry.get("quantity", 1))
+                    owned_items[iid_s] = stored
+            nodes.append(elem("item", _catalog_item_xml_attrs(entry, int(entry.get("quantity", 1)))))
+        elif etype == 4:
+            pid = int(entry.get("id", entry.get("item_id", 10081)))
+            if not already_granted:
+                _grant_standard_pack(profile, pid)
+            pack_attrs = _pack_item_attrs(entry)
+            pack_attrs.setdefault("team_id", 30)
+            nodes.append(elem("item", pack_attrs))
+    profile.data["pending_rewards"] = []
+    profile.save()
+    return elem("items", {"count": len(nodes)}, "".join(nodes))
+
+
+def _sync_squad_pitcher_energy(profile):
+    pe = profile.data.get("pitcher_rotation_energy") or {}
+    inv = profile.data.get("inventory") or {}
+    squad = profile.data.get("squad") or {}
+    for idx, cid in enumerate(squad.get("starters", [])[:5]):
+        card = inv.get(str(cid))
+        if isinstance(card, dict):
+            card["energy"] = max(0, min(100, bounded_int(pe.get(f"sp_slot_{idx + 1}", 100), 100, minimum=0, maximum=100)))
+    for idx, cid in enumerate(squad.get("relief", [])[:7]):
+        card = inv.get(str(cid))
+        if isinstance(card, dict):
+            e_key = "closer_slot_1" if idx == 6 else f"releiver_slot_{idx + 1}"
+            card["energy"] = max(0, min(100, bounded_int(pe.get(e_key, 100), 100, minimum=0, maximum=100)))
+
+
+def update_pitcher_rotation_energy(profile, params, *, save=True):
+    """Update pitcher rotation energy slots from pitcher_rotation_energy.update or post_stats."""
+    if not params:
+        return False
+    pe = profile.data.setdefault("pitcher_rotation_energy", default_pitcher_rotation_energy())
+    updated = False
+    for key in _PITCHER_ENERGY_KEYS:
+        candidates = (key, f"energy[{key}]")
+        if key.startswith("releiver_slot_"):
+            alt = "reliever_slot_" + key[len("releiver_slot_"):]
+            candidates = (key, f"energy[{key}]", alt, f"energy[{alt}]")
+        raw_val = None
+        for ck in candidates:
+            if ck in params and str(params[ck]).strip() != "":
+                raw_val = params[ck]
+                break
+        if raw_val is not None:
+            pe[key] = bounded_int(raw_val, pe.get(key, 100), minimum=0, maximum=100)
+            updated = True
+    if updated:
+        _sync_squad_pitcher_energy(profile)
+        if save:
+            profile.save()
+    return updated
+
+
+def pitcher_rotation_energy_xml(profile):
+    """Serialize <pitcher_rotation sp_slot_1..5 releiver_slot_1..7 closer_slot_1> (func_000B2A54)."""
+    pe = profile.data.setdefault("pitcher_rotation_energy", default_pitcher_rotation_energy())
+    attrs = {
+        key: bounded_int(pe.get(key, 100), 100, minimum=0, maximum=100)
+        for key in _PITCHER_ENERGY_KEYS
+    }
+    return elem("pitcher_rotation", attrs)

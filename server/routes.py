@@ -4,7 +4,7 @@ import datetime
 import hashlib
 import uuid
 
-from dd import get_xi_cpu_team, handle_dd_route, load_catalog_items, load_item_metadata_xml
+from dd import check_daily_login_xml, get_xi_cpu_team, handle_dd_route, load_catalog_items, load_item_metadata_xml
 from xml_proto import MLB15_DEFAULT_FLS_KEY, bounded_int, elem, envelope, xml_text
 
 # Complete set of dotted service routes discovered in BCUS00236 EBOOT.elf.
@@ -237,7 +237,13 @@ class Router:
         if route == "mlb_login.post_update":
             return envelope(self._player_profile_xml() + self._content_urls_xml() + elem("textures")), True
         if route == "mlb_login.check_daily":
-            return envelope(elem("daily_reward", {"available": 0, "claimed": 1, "stubs": self.profile.stubs})), True
+            return envelope(
+                check_daily_login_xml(
+                    self.profile,
+                    roster_players=self.roster_players,
+                    catalog_items=self.catalog_items,
+                )
+            ), True
         if route == "session.ping":
             return envelope(elem("session", {"alive": 1, "status": "ok"})), True
         if route == "server.get_ping_server":

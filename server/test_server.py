@@ -3552,6 +3552,121 @@ class DiamondDynastyAuditFixTests(unittest.TestCase):
             self.assertEqual(len(dd_matches), 1)
             self.assertEqual(dd_matches[0].attrib["id"], "99001")
 
+    def test_step4_daily_login_rewards_and_pitcher_rotation_energy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            prof = LocalProfile.from_name(tmp, "step4_test", online_id="Step4User")
+            prof.data["team"]["created"] = True
+            prof.save()
+            router = Router(prof, RosterStore(), 10215)
+
+            # 1. Daily Login 9-day cycle via mlb_login.check_daily
+            inv_before = len(prof.data["inventory"])
+            packs_before = next(p["quantity"] for p in prof.data["packs"] if int(p["id"]) == 10081)
+
+            r1 = parse_xml(router.dispatch("mlb_login.check_daily", {}, {})[0]).find("./response")
+            ld1 = r1.find("./login_data")
+            self.assertEqual(ld1.attrib["is_first_login"], "false")
+            self.assertEqual(ld1.attrib["is_daily_login"], "true")
+            self.assertEqual(ld1.attrib["stamps"], "1")
+            items1 = r1.findall("./items/item")
+            self.assertEqual(len(items1), 1)
+            self.assertEqual(items1[0].attrib["type_id"], "0")
+            self.assertEqual(len(prof.data["inventory"]), inv_before + 1)
+
+            # Same-day repeat call does NOT grant duplicate reward
+            r1_dup = parse_xml(router.dispatch("mlb_login.check_daily", {}, {})[0]).find("./response")
+            self.assertEqual(r1_dup.find("./login_data").attrib["is_daily_login"], "false")
+            self.assertEqual(r1_dup.find("./login_data").attrib["stamps"], "1")
+            self.assertEqual(r1_dup.find("./items").attrib["count"], "0")
+            self.assertEqual(len(prof.data["inventory"]), inv_before + 1)
+
+            # Advance days 2..8
+            for day in range(2, 9):
+                prof.data["daily_login"]["last_claim_date"] = f"2026-01-{day:02d}"
+                prof.save()
+                rd = parse_xml(router.dispatch("mlb_login.check_daily", {}, {})[0]).find("./response")
+                self.assertEqual(rd.find("./login_data").attrib["is_daily_login"], "true")
+                self.assertEqual(rd.find("./login_data").attrib["stamps"], str(day))
+                self.assertEqual(rd.find("./items").attrib["count"], "1")
+
+            # Day 9 grants 1 card + 1 Standard Pack (10081)
+            prof.data["daily_login"]["last_claim_date"] = "2026-01-09"
+            prof.save()
+            r9 = parse_xml(router.dispatch("mlb_login.check_daily", {}, {})[0]).find("./response")
+            self.assertEqual(r9.find("./login_data").attrib["stamps"], "9")
+            items9 = r9.findall("./items/item")
+            self.assertEqual(len(items9), 2)
+            self.assertEqual({el.attrib["type_id"] for el in items9}, {"0", "4"})
+            packs_after = next(p["quantity"] for p in prof.data["packs"] if int(p["id"]) == 10081)
+            self.assertEqual(packs_after, packs_before + 1)
+
+            # Day 10 wraps cleanly back to stamp 1
+            prof.data["daily_login"]["last_claim_date"] = "2026-01-10"
+            prof.save()
+            r10 = parse_xml(router.dispatch("mlb_login.check_daily", {}, {})[0]).find("./response")
+            self.assertEqual(r10.find("./login_data").attrib["stamps"], "1")
+
+            # 2. inventory.check_for_rewards drains pending_rewards queue once
+            empty_chk = parse_xml(router.dispatch("inventory.check_for_rewards", {}, {})[0]).find("./response/items")
+            self.assertEqual(empty_chk.attrib["count"], "0")
+            prof.data["pending_rewards"] = [
+                {"id": 10081, "item_id": 10081, "type_id": 4, "name": "Standard Pack", "quantity": 1, "texture_name": "15_Standardpack", "description": "Bonus pack"},
+            ]
+            prof.save()
+            chk = parse_xml(router.dispatch("inventory.check_for_rewards", {}, {})[0]).find("./response/items")
+            self.assertEqual(chk.attrib["count"], "1")
+            self.assertEqual(chk.find("./item").attrib["type_id"], "4")
+            self.assertEqual(next(p["quantity"] for p in prof.data["packs"] if int(p["id"]) == 10081), packs_before + 2)
+            chk2 = parse_xml(router.dispatch("inventory.check_for_rewards", {}, {})[0]).find("./response/items")
+            self.assertEqual(chk2.attrib["count"], "0")
+
+            # 3. pitcher_rotation_energy.view & .update (exact Sony keys incl. releiver_slot_1..7)
+            pe_init = parse_xml(router.dispatch("pitcher_rotation_energy.view", {}, {})[0]).find("./response/pitcher_rotation")
+            self.assertIsNotNone(pe_init)
+            for i in range(1, 6):
+                self.assertEqual(pe_init.attrib[f"sp_slot_{i}"], "100")
+            for i in range(1, 8):
+                self.assertEqual(pe_init.attrib[f"releiver_slot_{i}"], "100")
+            self.assertEqual(pe_init.attrib["closer_slot_1"], "100")
+
+            pe_upd = parse_xml(router.dispatch("pitcher_rotation_energy.update", {
+                "energy[sp_slot_1]": "42",
+                "energy[releiver_slot_2]": "65",
+                "energy[closer_slot_1]": "55",
+            }, {})[0]).find("./response/pitcher_rotation")
+            self.assertEqual(pe_upd.attrib["sp_slot_1"], "42")
+            self.assertEqual(pe_upd.attrib["releiver_slot_2"], "65")
+            self.assertEqual(pe_upd.attrib["closer_slot_1"], "55")
+
+            # Reload persists & reflects in arena_team.view <arena_player energy="..."/>
+            reloaded = LocalProfile.from_name(tmp, "step4_test")
+            router2 = Router(reloaded, RosterStore(), 10215)
+            tv_map = {
+                el.attrib["id"]: el.attrib
+                for el in parse_xml(router2.dispatch("arena_team.view", {"player_id": "10001"}, {})[0]).findall("./response/arena_players/arena_player")
+            }
+            sp1_id = str(reloaded.data["squad"]["starters"][0])
+            rp2_id = str(reloaded.data["squad"]["relief"][1])
+            cp_id = str(reloaded.data["squad"]["relief"][6])
+            self.assertEqual(tv_map[sp1_id]["energy"], "42")
+            self.assertEqual(tv_map[rp2_id]["energy"], "65")
+            self.assertEqual(tv_map[cp_id]["energy"], "55")
+
+            # Settling a subsequent game recovers fatigued pitchers by +20 (capped at 100)
+            g_raw, _ = router2.dispatch("game_player.create_game_and_join_server_cpu", {
+                "game[host_player_id]": "10001", "game[host_team_id]": "10001",
+                "game[remote_player_id]": "20001", "game[remote_team_id]": "20001",
+            }, {})
+            gid = parse_xml(g_raw).find("./response/game").attrib["id"]
+            router2.dispatch("game_player.post_stats", {
+                "game_id": gid, "stats[b_runs]": "4", "stats[opp_b_runs]": "1",
+                "stats[is_complete]": "true", "stats[innings_played]": "9",
+            }, {})
+            pe_after = parse_xml(router2.dispatch("pitcher_rotation_energy.view", {}, {})[0]).find("./response/pitcher_rotation")
+            self.assertEqual(pe_after.attrib["sp_slot_1"], "62")
+            self.assertEqual(pe_after.attrib["releiver_slot_2"], "85")
+            self.assertEqual(pe_after.attrib["closer_slot_1"], "75")
+
 
 if __name__ == "__main__":
     unittest.main()
