@@ -2025,8 +2025,39 @@ class DiamondDynastyAuditFixTests(unittest.TestCase):
             self.assertGreater(len(first_items), 0)
             self.assertTrue(first_items[0].attrib.get("market_name"))
             self.assertTrue(first_items[0].attrib.get("attribute_0_name"))
+            self.assertIn("roster_player_id", first_items[0].attrib)
+            self.assertIn("original_team_id", first_items[0].attrib)
+            self.assertIn("actionshot_handle", first_items[0].attrib)
+            if roster:
+                self.assertTrue(first_items[0].attrib["actionshot_handle"])
+            self.assertIn("has_actionshot", first_items[0].attrib)
+            self.assertIn(first_items[0].attrib["in_squad"], ("0", "1"))
             self.assertIsNotNone(mv.find("./dynamic_filters"))
             self.assertIsNotNone(mv.find("./main_filter"))
+
+            # Rarity filter passed via main_filter (as sent by EBOOT func_00246C2C) and dynamic_filter
+            mv_gold = parse_xml(router.dispatch("marketplace.view", {"page": "1", "main_filter": "GOLD"}, {})[0]).findall("./response/items/item")
+            self.assertGreater(len(mv_gold), 0)
+            for item in mv_gold:
+                self.assertEqual(item.attrib["rarity_id"], "3")
+            mv_diamond = parse_xml(router.dispatch("marketplace.view", {"page": "1", "main_filter": "DIAMOND"}, {})[0]).findall("./response/items/item")
+            if roster:
+                self.assertGreater(len(mv_diamond), 0)
+            for item in mv_diamond:
+                self.assertEqual(item.attrib["rarity_id"], "4")
+            mv_silver = parse_xml(router.dispatch("marketplace.view", {"page": "1", "main_filter": "SILVER"}, {})[0]).findall("./response/items/item")
+            self.assertGreater(len(mv_silver), 0)
+            for item in mv_silver:
+                self.assertEqual(item.attrib["rarity_id"], "2")
+            mv_dyn_gold = parse_xml(router.dispatch("marketplace.view", {"page": "1", "main_filter": "MLB_PLAYER", "dynamic_filter": "GOLD"}, {})[0]).findall("./response/items/item")
+            self.assertGreater(len(mv_dyn_gold), 0)
+            for item in mv_dyn_gold:
+                self.assertEqual(item.attrib["rarity_id"], "3")
+
+            # item_ref_id filters directly to that player card
+            ref_target_id = first_items[0].attrib["id"]
+            mv_ref = parse_xml(router.dispatch("marketplace.view", {"item_ref_id": ref_target_id}, {})[0]).findall("./response/items/item")
+            self.assertEqual([i.attrib["id"] for i in mv_ref], [ref_target_id])
             # Choose an affordable player from the catalog
             target = min(first_items, key=lambda e: int(e.attrib["buy_now"]))
             if int(target.attrib["buy_now"]) > 40000:

@@ -3970,7 +3970,13 @@ def _market_catalog(catalog_items=None, roster_players=None, main_filter="MLB_PL
                 "item_id": int(p["id"]),
                 "listing_id": int(p["id"]),
                 "type_id": 0,
+                "roster_id": int(p["id"]),
                 "roster_player_id": int(p.get("roster_player_id", p["id"])),
+                "actionshot_handle": str(p.get("actionshot_handle", "")),
+                "has_actionshot": _bool_str(bool(p.get("has_actionshot", bool(p.get("actionshot_handle"))))),
+                "original_team_id": int(p.get("original_team_id", p.get("mlb_team_id", p.get("team_id", 0)))),
+                "i_am_legend": _bool_str(bool(p.get("i_am_legend", False))),
+                "legend": 1 if p.get("i_am_legend") else 0,
                 "name": str(p.get("name", "")),
                 "market_name": str(p.get("name", "")),
                 "first_name": str(p.get("first_name", "")),
@@ -3998,23 +4004,23 @@ def _market_catalog(catalog_items=None, roster_players=None, main_filter="MLB_PL
             if int(it.get("type_id", 0)) != 2:
                 continue
             price = _market_base_price(it)
-            out.append({**it, "listing_id": int(it["id"]), "best_buy_price": max(25, int(price * 0.85)), "best_sell_price": price, "buy_now": price, "sell_now": max(25, int(price * 0.85)), "source": it})
+            out.append({**it, "market_name": str(it.get("name", "")), "listing_id": int(it["id"]), "best_buy_price": max(25, int(price * 0.85)), "best_sell_price": price, "buy_now": price, "sell_now": max(25, int(price * 0.85)), "source": it})
     elif flt in ("SPONSORSHIP", "SPONSORSHIPS", "PARTNERSHIP", "3"):
         for it in (catalog_items or []):
             if int(it.get("type_id", 0)) != 3:
                 continue
             price = _market_base_price(it)
-            out.append({**it, "listing_id": int(it["id"]), "best_buy_price": max(25, int(price * 0.85)), "best_sell_price": price, "buy_now": price, "sell_now": max(25, int(price * 0.85)), "source": it})
+            out.append({**it, "market_name": str(it.get("name", "")), "listing_id": int(it["id"]), "best_buy_price": max(25, int(price * 0.85)), "best_sell_price": price, "buy_now": price, "sell_now": max(25, int(price * 0.85)), "source": it})
     elif flt in ("STADIUM", "STADIUMS", "1"):
         for it in (catalog_items or []):
             if int(it.get("type_id", 0)) != 1:
                 continue
             price = _market_base_price(it)
-            out.append({**it, "listing_id": int(it["id"]), "best_buy_price": max(25, int(price * 0.85)), "best_sell_price": price, "buy_now": price, "sell_now": max(25, int(price * 0.85)), "source": it})
+            out.append({**it, "market_name": str(it.get("name", "")), "listing_id": int(it["id"]), "best_buy_price": max(25, int(price * 0.85)), "best_sell_price": price, "buy_now": price, "sell_now": max(25, int(price * 0.85)), "source": it})
     elif flt in ("PACK", "PACKS", "4"):
         for p in SHOP_PACKS:
             price = int(p["cost"])
-            out.append({**p, "listing_id": int(p["id"]), "best_buy_price": int(price * 0.85), "best_sell_price": price, "buy_now": price, "sell_now": int(price * 0.85), "rarity_id": 1, "source": p})
+            out.append({**p, "market_name": str(p.get("name", "")), "listing_id": int(p["id"]), "best_buy_price": int(price * 0.85), "best_sell_price": price, "buy_now": price, "sell_now": int(price * 0.85), "rarity_id": 1, "source": p})
     return out
 
 
@@ -4032,23 +4038,42 @@ def _find_market_entry(item_id, catalog_items=None, roster_players=None):
 
 def marketplace_view_xml(profile, params, catalog_items=None, roster_players=None):
     params = params or {}
-    main_filter = str(params.get("main_filter") or "MLB_PLAYER").strip().upper()
-    if main_filter not in {k for _, k in _MARKET_MAIN_FILTERS}:
-        main_filter = "MLB_PLAYER"
+    rarity_map = {"COMMON": 0, "BRONZE": 1, "SILVER": 2, "GOLD": 3, "DIAMOND": 4, "LEGEND": 5}
+    valid_main = {k for _, k in _MARKET_MAIN_FILTERS}
+    raw_main = str(params.get("main_filter") or "").strip().upper()
+    raw_dyn = str(params.get("dynamic_filter") or "").strip().upper()
+    if raw_main in valid_main:
+        catalog_filter = raw_main
+        effective_dyn = raw_dyn
+    else:
+        # EBOOT (func_00246C2C) binds dynamic_filters options (e.g. GOLD, DIAMOND) to HTTP param main_filter.
+        catalog_filter = "MLB_PLAYER"
+        effective_dyn = raw_dyn or raw_main
     page = max(1, bounded_int(params.get("page", 1), 1, minimum=1))
     per_page = 20
-    dyn_filter = str(params.get("dynamic_filter") or "").strip().upper()
     search = str(params.get("search_filter") or params.get("name") or "").strip().lower()
 
-    entries = _market_catalog(catalog_items, roster_players, main_filter)
-    if dyn_filter and dyn_filter != "ALL":
-        if dyn_filter in _TIER_ABBREV_MAP.values():
-            pass
-        elif dyn_filter in POSITION_CODE or dyn_filter in ("SP", "RP", "CP"):
-            entries = [e for e in entries if _card_matches_pos_filter(e.get("source", e), dyn_filter)]
-        elif dyn_filter in ("COMMON", "BRONZE", "SILVER", "GOLD", "DIAMOND", "LEGEND"):
-            rmap = {"COMMON": 0, "BRONZE": 1, "SILVER": 2, "GOLD": 3, "DIAMOND": 4, "LEGEND": 5}
-            entries = [e for e in entries if int(e.get("rarity_id", 0)) == rmap[dyn_filter]]
+    entries = _market_catalog(catalog_items, roster_players, catalog_filter)
+    raw_ref_id = params.get("item_ref_id")
+    if raw_ref_id is not None and str(raw_ref_id).strip() != "":
+        ref_id = bounded_int(raw_ref_id, 0)
+        if ref_id > 0:
+            entries = [
+                e for e in entries
+                if int(e.get("id", 0)) == ref_id or int(e.get("roster_player_id", 0)) == ref_id
+            ]
+    if effective_dyn and effective_dyn != "ALL":
+        if effective_dyn in rarity_map:
+            if effective_dyn == "LEGEND":
+                entries = [
+                    e for e in entries
+                    if int(e.get("rarity_id", 0)) == 5 or bool(e.get("source", e).get("i_am_legend"))
+                ]
+            else:
+                want_rarity = rarity_map[effective_dyn]
+                entries = [e for e in entries if int(e.get("rarity_id", 0)) == want_rarity]
+        elif effective_dyn in POSITION_CODE or effective_dyn in ("SP", "RP", "CP"):
+            entries = [e for e in entries if _card_matches_pos_filter(e.get("source", e), effective_dyn)]
     if search:
         entries = [e for e in entries if search in str(e.get("name", "")).lower()]
 
@@ -4056,9 +4081,11 @@ def marketplace_view_xml(profile, params, catalog_items=None, roster_players=Non
     page = min(page, total_pages)
     slice_rows = entries[(page - 1) * per_page : page * per_page]
 
+    squad_ids = _in_squad_ids(profile)
     items_xml = []
     for e in slice_rows:
         attrs = {k: v for k, v in e.items() if k != "source" and not isinstance(v, (list, dict))}
+        attrs["in_squad"] = 1 if (int(e.get("type_id", 0)) == 0 and int(e["id"]) in squad_ids) else 0
         items_xml.append(elem("item", attrs))
 
     has_new = 1 if profile.data.get("market_has_new_completed") else 0
