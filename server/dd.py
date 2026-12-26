@@ -2101,7 +2101,7 @@ def squad_lineup_xml(profile):
                 "roster_id": int(cid),
                 "roster_player_id": rpid,
                 "pos_value": pos_val,
-                "in_squad": "true",
+                "in_squad": 1,
                 "display_position": disp_pos,
                 "display_order": display_order,
                 "bat_hand": hand_col,
@@ -2590,6 +2590,7 @@ def _inventory_entries(profile, params=None):
 
     rows = []
     inv = profile.data.get("inventory", {})
+    squad_ids = _in_squad_ids(profile)
     for cid in sorted(inv.keys(), key=lambda x: int(x)):
         card = inv[cid]
         if want_type is not None and want_type != 0:
@@ -2598,7 +2599,11 @@ def _inventory_entries(profile, params=None):
             continue
         if want_rarity is not None and int(card.get("rarity_id", card.get("rarity", 0))) != want_rarity:
             continue
-        extra = {"type_id": 0, "quantity": int(card.get("quantity", 1))}
+        extra = {
+            "type_id": 0,
+            "quantity": int(card.get("quantity", 1)),
+            "in_squad": 1 if int(cid) in squad_ids else 0,
+        }
         extra.update(_card_ui_attrs(card))
         rows.append(_player_xml(card, "item", extra))
     owned_items = profile.data.get("items", {})
@@ -2698,7 +2703,8 @@ def squad_inventory_xml(profile, params=None):
     for cid, card in matched:
         rpid = int(card.get("roster_player_id", cid))
         extra = {
-            "in_squad": _bool_str(int(cid) in squad_ids),
+            # Card switcher widget and func_001BFAE4 parse in_squad via strtol as 0/1, not "true"/"false".
+            "in_squad": 1 if int(cid) in squad_ids else 0,
             "display_position": card.get("display_position", card.get("role") or card.get("position", "1B")),
             "rank": int(card.get("rank", card.get("ovr", 75))),
             "mlb_team_id": int(card.get("mlb_team_id", card.get("team_id", 0))),
@@ -4310,6 +4316,7 @@ def collections_view_xml(profile, params, roster_players=None):
     can_reward = (not claimed) and total_cards > 0 and (owned_count >= total_cards or owned_count >= min(total_cards, 5))
 
     displayed = [p for p in pool if int(p.get("roster_player_id", p["id"])) in owned_ids] if show_owned else pool
+    squad_ids = _in_squad_ids(profile)
     cards_xml = []
     for p in displayed:
         rid = int(p.get("roster_player_id", p["id"]))
@@ -4319,7 +4326,7 @@ def collections_view_xml(profile, params, roster_players=None):
             "roster_id": int(p["id"]),
             "roster_player_id": rid,
             "owned": "true" if owned else "false",
-            "in_squad": "true" if int(p["id"]) in _in_squad_ids(profile) else "false",
+            "in_squad": 1 if int(p["id"]) in squad_ids else 0,
             "display_position": p.get("display_position", p.get("role") or p.get("position", "1B")),
             "rank": int(p.get("rank", p.get("ovr", 75))),
             **_card_ui_attrs(p),
@@ -5238,7 +5245,7 @@ def _feed_cards_xml(profile, params=None):
     slice_rows = cands[(page - 1) * per_page : page * per_page]
     rows = "".join(
         _player_xml(c, "arena_card", {
-            "in_squad": "false",
+            "in_squad": 0,
             "roster_id": int(cid),
             "roster_player_id": int(c.get("roster_player_id", cid)),
             "display_position": c.get("display_position", c.get("role") or c.get("position", "1B")),
@@ -5441,7 +5448,7 @@ def handle_dd_route(route, profile, params, files, catalog_items=None, roster_pl
         candidates, winner_idx, last_idx = profile.create_postgame_picks(roster_players=roster_players)
         cards_xml = "".join(
             _player_xml(c, "arena_card", {
-                "in_squad": "false",
+                "in_squad": 0,
                 "display_position": c.get("display_position", c.get("role") or c.get("position", "1B")),
                 "rank": int(c.get("rank", c.get("ovr", 75))),
                 **_card_ui_attrs(c),

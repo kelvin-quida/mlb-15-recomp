@@ -337,7 +337,7 @@ class ProfileAndRouteTests(unittest.TestCase):
             self.assertGreaterEqual(len(arena_cards), 5)
             ovrs = [int(c.attrib["ovr"]) for c in arena_cards]
             self.assertEqual(ovrs, sorted(ovrs, reverse=True))
-            self.assertIn(arena_cards[0].attrib["in_squad"], ("true", "false"))
+            self.assertIn(arena_cards[0].attrib["in_squad"], ("0", "1"))
             self.assertIn("display_position", arena_cards[0].attrib)
             self.assertIn("rank", arena_cards[0].attrib)
             self.assertEqual(arena_cards[0].attrib["all_positions"], "0")
@@ -599,6 +599,10 @@ class ProfileAndRouteTests(unittest.TestCase):
                     self.assertEqual(by_card_id["9103"]["rarity_id"], "5")
                     self.assertEqual(by_card_id["9104"]["mlb_team_color"], "30")
                     self.assertEqual(by_card_id["9104"]["rarity_id"], "0")
+                    for starter_id in prof.data["squad"]["starters"]:
+                        self.assertEqual(by_card_id[str(starter_id)]["in_squad"], "1")
+                    for bench_sp_id in ("9102", "9103", "9104"):
+                        self.assertEqual(by_card_id[bench_sp_id]["in_squad"], "0")
                 elif tab == "CF":
                     self.assertEqual(cards[0].attrib["id"], "9101")
                     self.assertEqual(cards[0].attrib["all_positions"], "7")
@@ -628,6 +632,7 @@ class ProfileAndRouteTests(unittest.TestCase):
                 for n in pos_nodes:
                     self.assertIn(n.attrib["bat_hand"], ("R", "L", "S"))
                     self.assertIn("team", n.attrib)
+                    self.assertEqual(n.attrib["in_squad"], "1")
 
             # arena_home.panels returns matching <squad_stats> and 9 populated <roster>/<position> badges
             hp_resp = parse_xml(
@@ -718,6 +723,69 @@ class ProfileAndRouteTests(unittest.TestCase):
             router.dispatch("arena_squad.swap_position", {"slot_from": "2", "slot_to": "3"}, {})
             self.assertEqual(reloaded.data["squad"]["lineup"][2], l3)
             self.assertEqual(reloaded.data["squad"]["lineup"][3], l2)
+
+            # Assigning 9102 into starters slot 0 flips in_squad flags for 9102 and the displaced starter
+            old_sp0 = reloaded.data["squad"]["starters"][0]
+            router.dispatch(
+                "arena_squad.assign_player",
+                {"arena_team_id": "10001", "roster_id": "9102", "slot": "0", "type": "starters"},
+                {},
+            )
+            sp_after = {
+                c.attrib["id"]: c.attrib["in_squad"]
+                for c in parse_xml(
+                    router.dispatch("arena_squad.view_inventory", {"filter_pos_name": "SP"}, {})[0]
+                ).findall("./response/arena_cards/arena_card")
+            }
+            self.assertEqual(sp_after["9102"], "1")
+            self.assertEqual(sp_after[str(old_sp0)], "0")
+
+            # inventory.view player cards emit "1"/"0" matching squad membership
+            squad_ids_now = {str(cid) for g in reloaded.data["squad"].values() for cid in g}
+            inv_cards = parse_xml(
+                router.dispatch("inventory.view", {"type_id": "0", "per_page": "200"}, {})[0]
+            ).findall("./response/items/item")
+            self.assertGreater(len(inv_cards), 0)
+            for item in inv_cards:
+                expected = "1" if item.attrib["id"] in squad_ids_now else "0"
+                self.assertEqual(item.attrib["in_squad"], expected)
+
+            # arena_collection.view emits "1"/"0" for in_squad
+            prev_roster = router.roster_players
+            router.roster_players = [
+                reloaded.data["inventory"]["9102"],
+                reloaded.data["inventory"][str(old_sp0)],
+            ]
+            try:
+                col_in = parse_xml(
+                    router.dispatch("arena_collection.view", {"team_id": "2"}, {})[0]
+                ).findall("./response/arena_cards/arena_card")
+                self.assertEqual([(c.attrib["id"], c.attrib["in_squad"]) for c in col_in], [("9102", "1")])
+                col_out = parse_xml(
+                    router.dispatch("arena_collection.view", {"team_id": "1"}, {})[0]
+                ).findall("./response/arena_cards/arena_card")
+                self.assertGreater(len(col_out), 0)
+                col_out_map = {c.attrib["id"]: c.attrib["in_squad"] for c in col_out}
+                self.assertEqual(col_out_map[str(old_sp0)], "0")
+                for cid, val in col_out_map.items():
+                    self.assertEqual(val, "1" if cid in squad_ids_now else "0")
+            finally:
+                router.roster_players = prev_roster
+
+            # feed_cards and create_picks emit "0" for in_squad
+            feed_cards = parse_xml(
+                router.dispatch("arena_player.feed_cards", {}, {})[0]
+            ).findall("./response/arena_cards/arena_card")
+            self.assertGreater(len(feed_cards), 0)
+            for c in feed_cards:
+                self.assertEqual(c.attrib["in_squad"], "0")
+
+            pick_cards = parse_xml(
+                router.dispatch("arena_player.create_picks", {"game_id": "g_insquad"}, {})[0]
+            ).findall("./response/arena_cards/arena_card")
+            self.assertEqual(len(pick_cards), 10)
+            for c in pick_cards:
+                self.assertEqual(c.attrib["in_squad"], "0")
 
             # generate_lineup promotes highest-OVR SP (9102) and CF (9101)
             gen_root = parse_xml(router.dispatch("arena_squad.generate_lineup", {}, {})[0])
