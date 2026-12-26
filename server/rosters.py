@@ -27,6 +27,10 @@ _POS_NAMES = {
 _ROLE_NAMES = {0: "SP", 1: "RP", 2: "CP"}
 _PLR_PROF_STRIDE = 0x8E
 _PLR_ATT_STRIDE = 38
+_PLR_STATS_STRIDE = 152
+_PLR_PITCH_STATS_STRIDE = 97
+_PLR_CAREER_SLOTS = 29
+_PLR_CAREER_STRIDE = 12
 _ROSTER_HLPR_STRIDE = 0x1F7
 _ACTIONSHOT_STRIP = str.maketrans("", "", " '.,`-")
 
@@ -171,6 +175,147 @@ def _parse_roster_team_map(rosters_bin):
     return out
 
 
+def _fmt_avg(hits, ab):
+    if ab <= 0:
+        return ".000"
+    val = int(round((hits * 1000.0) / ab))
+    return f"{val / 1000.0:.3f}" if val >= 1000 else f".{val:03d}"
+
+
+def _fmt_ip(ip_thirds):
+    if ip_thirds <= 0:
+        return "0.0"
+    return f"{ip_thirds // 3}.{ip_thirds % 3}"
+
+
+def _fmt_era(er, ip_thirds):
+    if ip_thirds <= 0:
+        return "0.00"
+    return f"{(er * 27.0) / ip_thirds:.2f}"
+
+
+def _fmt_whip(hits, bb, ip_thirds):
+    if ip_thirds <= 0:
+        return "0.00"
+    return f"{((hits + bb) * 3.0) / ip_thirds:.2f}"
+
+
+def _extract_stats_tables(stats_bin, prof_cnt):
+    """Locate 2014 season and career stat sections inside STATS_PS3.BIN."""
+    if not stats_bin:
+        return None
+    ps_tag = stats_bin.find(b"[DATA]PLR_STATS\x00")
+    if ps_tag == -1 or ps_tag + 26 > len(stats_bin):
+        return None
+    ps_cnt = struct.unpack_from(">I", stats_bin, ps_tag + 22)[0]
+    ps_start = ps_tag + 26
+    if ps_cnt < prof_cnt or ps_start + prof_cnt * _PLR_STATS_STRIDE > len(stats_bin):
+        return None
+
+    pp_tag = stats_bin.find(b"PLR_PITCH_STATS\x00", ps_start)
+    pp_cnt, pp_start = 0, -1
+    if pp_tag != -1 and pp_tag + 20 <= len(stats_bin):
+        pp_cnt = struct.unpack_from(">I", stats_bin, pp_tag + 16)[0]
+        pp_start = pp_tag + 20
+
+    pc_tag = stats_bin.find(b"PLR_CAREER_STATS\x00", ps_start)
+    pc_cnt, pc_start = 0, -1
+    if pc_tag != -1 and pc_tag + 20 <= len(stats_bin):
+        pc_cnt = struct.unpack_from(">I", stats_bin, pc_tag + 16)[0]
+        pc_start = pc_tag + 20
+
+    return {
+        "buf": stats_bin,
+        "ps_start": ps_start,
+        "pp_cnt": pp_cnt,
+        "pp_start": pp_start,
+        "pc_cnt": pc_cnt,
+        "pc_start": pc_start,
+    }
+
+
+def _player_historical_stats(stats_tables, idx, p_idx, is_pitcher):
+    """Return (season_2014_dict, career_dict) extracted from STATS_PS3.BIN."""
+    if not stats_tables:
+        return {}, {}
+    sb = stats_tables["buf"]
+    s_base = stats_tables["ps_start"] + idx * _PLR_STATS_STRIDE
+    pc_start = stats_tables["pc_start"]
+    has_career = pc_start != -1 and ((idx + 1) * _PLR_CAREER_SLOTS) <= stats_tables["pc_cnt"]
+
+    def _car_slot(slot):
+        if not has_career:
+            return (0, 0, 0, 0, 0, 0)
+        off = pc_start + (idx * _PLR_CAREER_SLOTS + slot) * _PLR_CAREER_STRIDE
+        return struct.unpack_from(">6H", sb, off)
+
+    if is_pitcher:
+        pp_start = stats_tables["pp_start"]
+        if pp_start != -1 and 0 <= p_idx < stats_tables["pp_cnt"] and pp_start + (p_idx + 1) * _PLR_PITCH_STATS_STRIDE <= len(sb):
+            pb = pp_start + p_idx * _PLR_PITCH_STATS_STRIDE
+            g = int(sb[pb + 0])
+            w = int(sb[pb + 9])
+            l = int(sb[pb + 15])
+            sv = int(sb[pb + 21])
+            hits = struct.unpack_from(">H", sb, pb + 38)[0]
+            er = struct.unpack_from(">H", sb, pb + 48)[0]
+            hr = int(sb[pb + 57])
+            bb = int(sb[pb + 60])
+            so = struct.unpack_from(">H", sb, pb + 63)[0]
+            ip_thirds = struct.unpack_from(">H", sb, pb + 80)[0]
+        else:
+            er, ip_thirds, w, l, sv, so = _car_slot(1)
+            g, hits, bb, hr = 0, 0, 0, 0
+        season_2014 = {
+            "g": g, "w": int(w), "l": int(l), "sv": int(sv),
+            "hits": int(hits), "er": int(er), "bb": int(bb), "hr": int(hr),
+            "so": int(so), "ip_thirds": int(ip_thirds),
+            "ip": _fmt_ip(ip_thirds), "era": _fmt_era(er, ip_thirds),
+            "whip": _fmt_whip(hits, bb, ip_thirds),
+        }
+        c_er, c_ip_thirds, c_w, c_l, c_sv, c_so = _car_slot(28)
+        career_stats = {
+            "w": int(c_w), "l": int(c_l), "sv": int(c_sv),
+            "er": int(c_er), "so": int(c_so), "ip_thirds": int(c_ip_thirds),
+            "ip": _fmt_ip(c_ip_thirds), "era": _fmt_era(c_er, c_ip_thirds),
+        }
+        return season_2014, career_stats
+
+    g = int(sb[s_base + 0])
+    ab = struct.unpack_from(">H", sb, s_base + 1)[0]
+    h = struct.unpack_from(">H", sb, s_base + 15)[0]
+    doubles = int(sb[s_base + 27])
+    triples = int(sb[s_base + 31])
+    hr = int(sb[s_base + 35])
+    runs = struct.unpack_from(">H", sb, s_base + 43)[0]
+    rbi = struct.unpack_from(">H", sb, s_base + 45)[0]
+    so = struct.unpack_from(">H", sb, s_base + 55)[0]
+    bb = int(sb[s_base + 61])
+    hbp = int(sb[s_base + 64])
+    sf = int(sb[s_base + 65])
+    tb = struct.unpack_from(">H", sb, s_base + 79)[0]
+    sb_cnt = int(sb[s_base + 89])
+    obp_den = ab + bb + hbp + sf
+    obp = _fmt_avg(h + bb + hbp, obp_den)
+    slg = _fmt_avg(tb, ab)
+    ops_val = int(round((((h + bb + hbp) / obp_den) if obp_den > 0 else 0.0) * 1000.0 + ((tb / ab) if ab > 0 else 0.0) * 1000.0))
+    ops = f"{ops_val / 1000.0:.3f}" if ops_val >= 1000 else f".{ops_val:03d}"
+    season_2014 = {
+        "g": g, "ab": int(ab), "h": int(h), "r": int(runs),
+        "doubles": doubles, "triples": triples, "hr": hr,
+        "rbi": int(rbi), "sb": sb_cnt, "so": int(so), "bb": bb,
+        "hbp": int(hbp), "sf": int(sf), "tb": int(tb),
+        "avg": _fmt_avg(h, ab), "obp": obp, "slg": slg, "ops": ops,
+    }
+    c_ab, c_h, c_hr, c_rbi, c_sb, c_so = _car_slot(28)
+    career_stats = {
+        "ab": int(c_ab), "h": int(c_h), "hr": int(c_hr),
+        "rbi": int(c_rbi), "sb": int(c_sb), "so": int(c_so),
+        "avg": _fmt_avg(c_h, c_ab),
+    }
+    return season_2014, career_stats
+
+
 def _rarity_from_ovr(ovr):
     if ovr >= 93:
         return 4  # Diamond
@@ -208,6 +353,8 @@ def load_roster_players(zip_path):
         return []
     players = raw[12:12 + s1]
     rosters_bin = raw[12 + s1:12 + s1 + s2] if 12 + s1 + s2 <= len(raw) else b""
+    s3 = struct.unpack_from(">I", raw, 8)[0] if len(raw) >= 12 else 0
+    stats_bin = raw[12 + s1 + s2:12 + s1 + s2 + s3] if 12 + s1 + s2 + s3 <= len(raw) else b""
     team_map = _parse_roster_team_map(rosters_bin)
 
     prof_tag = players.find(b"[DATA]PLR_PROFS\x00")
@@ -234,6 +381,8 @@ def load_roster_players(zip_path):
         patt_cnt = struct.unpack_from(">I", players, patt_tag + 16)[0]
         patt_start = patt_tag + 20
 
+    stats_tables = _extract_stats_tables(stats_bin, prof_cnt)
+
     def _clamp(v, lo=1, hi=99):
         return max(lo, min(hi, int(v)))
 
@@ -243,6 +392,7 @@ def load_roster_players(zip_path):
     for i in range(prof_cnt):
         b = prof_start + i * _PLR_PROF_STRIDE
         u0 = struct.unpack_from(">I", players, b)[0]
+        u8 = struct.unpack_from(">I", players, b + 8)[0]
         up4 = struct.unpack_from(">I", players, b + 16)[0]
         sp = struct.unpack_from(">i", players, b + 24)[0]
         pos_code = (sp >> 11) & 0xF
@@ -275,6 +425,14 @@ def load_roster_players(zip_path):
         jersey = ((up4 >> 25) & 0x7F) or 1
         bats = {0: "R", 1: "L", 2: "S"}.get((u0 >> 7) & 3, "R")
         throws = "L" if (up4 & 1) else "R"
+        weight_lbs = ((u0 >> 23) & 0x1FF) + 100
+        height_in = (u0 >> 16) & 0x7F
+        age = (u0 >> 9) & 0x7F
+        service_years = u8 & 0xFF
+        sec_positions = {
+            f"secondary_pos_{_POS_NAMES[code].lower()}": bool(pos_code != code and ((up4 >> (11 - code)) & 1))
+            for code in range(1, 9)
+        }
         team_id = team_map.get(i + 1, 30)
         actionshot_handle = f"{_clean_actionshot_part(last)}_{_clean_actionshot_part(first)}"
 
@@ -377,6 +535,11 @@ def load_roster_players(zip_path):
             "has_actionshot": True,
             "i_am_legend": (team_id in (32, 33)),
             "jersey_number": jersey,
+            "age": age,
+            "height": height_in,
+            "weight": weight_lbs,
+            "service_years": service_years,
+            **sec_positions,
             "bats": bats,
             "throws": throws,
             "contact_right": con_r,
@@ -418,6 +581,11 @@ def load_roster_players(zip_path):
             "pitcher_atts_24": pitcher_atts_24,
             "sell_price": max(25, 100 * max(1, rarity)),
         })
+        season_2014, career_stats = _player_historical_stats(stats_tables, i, p_idx, is_pitcher)
+        if season_2014:
+            out[-1]["season_2014"] = season_2014
+        if career_stats:
+            out[-1]["career_stats"] = career_stats
     return out
 
 

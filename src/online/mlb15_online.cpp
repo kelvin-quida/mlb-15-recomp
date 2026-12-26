@@ -68,6 +68,15 @@ s32  cellSysutilQueueGuestCallbackArgs(u32 opd, const u64 args[8]);
 
 namespace {
 
+inline u8 vm_read8(u32 ea) {
+    return vm_base[ea];
+}
+
+inline void vm_write8(u32 ea, u8 val) {
+    vm_note_write(ea, 1);
+    vm_base[ea] = val;
+}
+
 inline u32 vm_read32(u32 ea) {
     u32 raw = 0;
     std::memcpy(&raw, vm_base + ea, 4);
@@ -76,6 +85,16 @@ inline u32 vm_read32(u32 ea) {
 #else
     return __builtin_bswap32(raw);
 #endif
+}
+
+inline void vm_write16(u32 ea, u16 val) {
+#ifdef _WIN32
+    u16 be = _byteswap_ushort(val);
+#else
+    u16 be = __builtin_bswap16(val);
+#endif
+    vm_note_write(ea, 2);
+    std::memcpy(vm_base + ea, &be, 2);
 }
 
 inline void vm_write32(u32 ea, u32 val) {
@@ -1461,4 +1480,172 @@ extern "C" void mlb15_online_register_hle(void) {
     ps3_hle_register(0xBF6E3659u, "cellHttpClientSetRecvBufferSize",               (void*)mlb_cellHttpClientSetOk);
     ps3_hle_register(0x6884CDB7u, "cellHttp_6884CDB7",                             (void*)mlb_cellHttpClientSetOk);
     ps3_hle_register(0xADD66B5Cu, "cellHttp_ADD66B5C",                             (void*)mlb_cellHttpClientSetOk);
+}
+
+namespace {
+
+const char* find_xml_attr(u32 xml_ea, const char* target) {
+    if (!vm_base || !xml_ea || !target) return nullptr;
+    const u32 list_hdr = vm_read32(xml_ea + 0x0Cu);
+    if (!list_hdr) return nullptr;
+    u32 best = list_hdr;
+    u32 node = vm_read32(list_hdr + 0x04u);
+    for (int steps = 0; node && steps < 512; ++steps) {
+        if (vm_read8(node + 0x15u) != 0) break;
+        const char* key = guest_cstr(vm_read32(node + 0x0Cu));
+        if (!key) break;
+        if (std::strcmp(key, target) < 0) {
+            node = vm_read32(node + 0x08u);
+        } else {
+            best = node;
+            node = vm_read32(node + 0x00u);
+        }
+    }
+    if (best == list_hdr) return nullptr;
+    const char* best_key = guest_cstr(vm_read32(best + 0x0Cu));
+    if (!best_key || std::strcmp(target, best_key) != 0) return nullptr;
+    return guest_cstr(vm_read32(best + 0x10u));
+}
+
+inline u8 clamp_u8(unsigned long v) {
+    return static_cast<u8>(v > 0xFFul ? 0xFFu : v);
+}
+
+inline u16 clamp_u16(unsigned long v) {
+    return static_cast<u16>(v > 0xFFFFul ? 0xFFFFu : v);
+}
+
+bool parse_csv_ul(const char* s, unsigned long* out, int count) {
+    if (!s || !out || count <= 0) return false;
+    const char* p = s;
+    for (int i = 0; i < count; ++i) {
+        char* next = nullptr;
+        out[i] = std::strtoul(p, &next, 10);
+        if (next == p) return false;
+        p = next;
+        if (i + 1 < count) {
+            if (*p != ',') return false;
+            ++p;
+        }
+    }
+    return true;
+}
+
+} // namespace
+
+extern "C" void mlb15_online_post_arena_player(unsigned int player_ea, unsigned int xml_ea) {
+    if (!mlb15_online_is_enabled() || !vm_base || !player_ea || !xml_ea) return;
+
+    bool has_slot1 = false;
+    u16 slot1_vals[6] = {0, 0, 0, 0, 0, 0};
+
+    const char* career = find_xml_attr(xml_ea, "career_stats");
+    if (career && *career) {
+        const char* p = career;
+        while (*p) {
+            char* next = nullptr;
+            unsigned long slot = std::strtoul(p, &next, 10);
+            if (next == p || *next != ':') break;
+            p = next + 1;
+            u16 vals[6] = {0, 0, 0, 0, 0, 0};
+            bool ok = true;
+            for (int i = 0; i < 6; ++i) {
+                unsigned long v = std::strtoul(p, &next, 10);
+                if (next == p) {
+                    ok = false;
+                    break;
+                }
+                vals[i] = clamp_u16(v);
+                p = next;
+                if (i < 5) {
+                    if (*p != ',') {
+                        ok = false;
+                        break;
+                    }
+                    ++p;
+                }
+            }
+            if (ok && slot < 29u) {
+                if (slot == 1u) {
+                    has_slot1 = true;
+                    for (int i = 0; i < 6; ++i) slot1_vals[i] = vals[i];
+                }
+                const u32 block_ea = vm_read32(static_cast<u32>(player_ea) + 0x18u + static_cast<u32>(slot) * 4u);
+                if (block_ea) {
+                    for (u32 i = 0; i < 6u; ++i) {
+                        vm_write16(block_ea + i * 2u, vals[i]);
+                    }
+                }
+            }
+            if (*p == '|') {
+                ++p;
+            } else {
+                break;
+            }
+        }
+    }
+
+    // PlayerCard\PlayerCard (func_002983E8) reads PERM_STATS (*(player + 0x08))
+    // for the 2014 row during the 2015 season.
+    const u32 perm_ea = vm_read32(static_cast<u32>(player_ea) + 0x08u);
+    if (!perm_ea) return;
+
+    const char* perm = find_xml_attr(xml_ea, "perm_stats");
+    if (perm && perm[0] == 'B' && perm[1] == ':') {
+        unsigned long v[14] = {};
+        if (parse_csv_ul(perm + 2, v, 14)) {
+            vm_write8(perm_ea + 0x22u, clamp_u8(v[0]));    // GAMES
+            vm_write16(perm_ea + 0x00u, clamp_u16(v[1]));  // AT_BATS
+            vm_write16(perm_ea + 0x0Au, clamp_u16(v[2]));  // HITS
+            vm_write8(perm_ea + 0x2Du, clamp_u8(v[3]));    // DOUBLES
+            vm_write8(perm_ea + 0x31u, clamp_u8(v[4]));    // TRIPLES
+            vm_write8(perm_ea + 0x35u, clamp_u8(v[5]));    // HR
+            vm_write16(perm_ea + 0x10u, clamp_u16(v[6]));  // RUNS
+            vm_write16(perm_ea + 0x12u, clamp_u16(v[7]));  // RBI
+            vm_write16(perm_ea + 0x14u, clamp_u16(v[8]));  // STRIKEOUTS
+            vm_write8(perm_ea + 0x49u, clamp_u8(v[9]));    // BASE_on_BALLS
+            vm_write8(perm_ea + 0x4Cu, clamp_u8(v[10]));   // HIT_BY_PITCH
+            vm_write8(perm_ea + 0x4Du, clamp_u8(v[11]));   // SAC_FLY
+            vm_write16(perm_ea + 0x16u, clamp_u16(v[12])); // TOTAL_BASES
+            vm_write8(perm_ea + 0x59u, clamp_u8(v[13]));   // STOLEN_BASES
+        }
+    } else if (perm && perm[0] == 'P' && perm[1] == ':') {
+        unsigned long v[10] = {};
+        if (parse_csv_ul(perm + 2, v, 10)) {
+            const u32 pitch_ea = vm_read32(perm_ea + 0x98u);
+            if (pitch_ea) {
+                vm_write8(pitch_ea + 0x28u, clamp_u8(v[0]));    // P_GAMES
+                vm_write8(pitch_ea + 0x31u, clamp_u8(v[1]));    // P_WINS
+                vm_write8(pitch_ea + 0x37u, clamp_u8(v[2]));    // P_LOSSES
+                vm_write8(pitch_ea + 0x3Du, clamp_u8(v[3]));    // P_SAVES
+                vm_write16(pitch_ea + 0x06u, clamp_u16(v[4]));  // P_HITS
+                vm_write16(pitch_ea + 0x0Eu, clamp_u16(v[5]));  // P_EARNEDRUNS
+                vm_write8(pitch_ea + 0x50u, clamp_u8(v[6]));    // P_BASEONBALLS
+                vm_write16(pitch_ea + 0x14u, clamp_u16(v[7]));  // P_STRIKEOUTS
+                vm_write16(pitch_ea + 0x22u, clamp_u16(v[8]));  // P_IP
+                vm_write8(pitch_ea + 0x4Du, clamp_u8(v[9]));    // P_HOMERUNS
+            }
+        }
+    } else if (has_slot1) {
+        const u32 prof_ea = vm_read32(static_cast<u32>(player_ea) + 0x00u);
+        const bool is_pitcher = prof_ea && (((vm_read32(prof_ea + 0x34u) >> 11) & 0x3Fu) == 0u);
+        if (is_pitcher) {
+            const u32 pitch_ea = vm_read32(perm_ea + 0x98u);
+            if (pitch_ea) {
+                vm_write16(pitch_ea + 0x0Eu, slot1_vals[0]);        // P_EARNEDRUNS
+                vm_write16(pitch_ea + 0x22u, slot1_vals[1]);        // P_IP
+                vm_write8(pitch_ea + 0x31u, clamp_u8(slot1_vals[2])); // P_WINS
+                vm_write8(pitch_ea + 0x37u, clamp_u8(slot1_vals[3])); // P_LOSSES
+                vm_write8(pitch_ea + 0x3Du, clamp_u8(slot1_vals[4])); // P_SAVES
+                vm_write16(pitch_ea + 0x14u, slot1_vals[5]);        // P_STRIKEOUTS
+            }
+        } else {
+            vm_write16(perm_ea + 0x00u, slot1_vals[0]);             // AT_BATS
+            vm_write16(perm_ea + 0x0Au, slot1_vals[1]);             // HITS
+            vm_write8(perm_ea + 0x35u, clamp_u8(slot1_vals[2]));    // HR
+            vm_write16(perm_ea + 0x12u, slot1_vals[3]);             // RBI
+            vm_write8(perm_ea + 0x59u, clamp_u8(slot1_vals[4]));    // STOLEN_BASES
+            vm_write16(perm_ea + 0x14u, slot1_vals[5]);             // STRIKEOUTS
+        }
+    }
 }

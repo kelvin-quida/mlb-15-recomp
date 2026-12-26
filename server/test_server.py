@@ -1892,6 +1892,37 @@ class DiamondDynastyAuditFixTests(unittest.TestCase):
                 self.assertIsNotNone(vc)
                 self.assertEqual(int(vc.attrib["ovr"]), int(sample["ovr"]))
                 self.assertIsNotNone(vc_resp.find("./statbars/statpage/column/stat"))
+                self.assertEqual(len(vc_resp.findall("./statgrid/statcol")), 7)
+                self.assertEqual(len(vc_resp.findall("./statgrid/statcol")[0].findall("./stat")), 3)
+
+                # Historical 2014 and career stats from STATS_PS3.BIN (batter & pitcher, plus owned enrichment)
+                trout = next(p for p in roster if p["name"] == "Mike Trout")
+                t_resp = parse_xml(router.dispatch("arena_player.view_card", {"roster_player_id": str(trout["roster_player_id"])}, {})[0]).find("./response")
+                t_cols = t_resp.findall("./statgrid/statcol")
+                self.assertEqual(len(t_cols), 7)
+                t_avg_stats = {s.attrib["name"]: s.attrib["value"] for s in t_cols[0].findall("./stat")}
+                self.assertEqual(t_avg_stats["2014 AVG"], ".287")
+                self.assertEqual(t_avg_stats["CAR AVG"], ".305")
+                t_hr_stats = {s.attrib["name"]: s.attrib["value"] for s in t_cols[1].findall("./stat")}
+                self.assertEqual(t_hr_stats["2014 HR"], "36")
+                self.assertEqual(t_hr_stats["CAR HR"], "98")
+
+                kershaw = next(p for p in roster if p["name"] == "Clayton Kershaw")
+                k_resp = parse_xml(router.dispatch("arena_player.view_card", {"roster_player_id": str(kershaw["roster_player_id"])}, {})[0]).find("./response")
+                k_cols = k_resp.findall("./statgrid/statcol")
+                self.assertEqual(len(k_cols), 7)
+                k_era_stats = {s.attrib["name"]: s.attrib["value"] for s in k_cols[2].findall("./stat")}
+                self.assertEqual(k_era_stats["2014 ERA"], "1.77")
+                self.assertEqual(k_era_stats["CAR ERA"], "2.48")
+
+                # Owned inventory card lacking pre-saved historical dicts should still enrich from roster
+                stale_owned = dict(trout)
+                stale_owned.pop("season_2014", None)
+                stale_owned.pop("career_stats", None)
+                prof.data["inventory"][str(trout["id"])] = stale_owned
+                to_resp = parse_xml(router.dispatch("arena_player.view_card", {"id": str(trout["id"])}, {})[0]).find("./response")
+                to_cols = to_resp.findall("./statgrid/statcol")
+                self.assertEqual({s.attrib["name"]: s.attrib["value"] for s in to_cols[0].findall("./stat")}["2014 AVG"], ".287")
 
             # Pack open populates 5 stat bars (both legacy & 0-indexed attribute_0..4) & no raw list strings on <item>
             opened_before = int(prof.data.get("packs_opened", 0))
@@ -2011,6 +2042,10 @@ class DiamondDynastyAuditFixTests(unittest.TestCase):
             self.assertEqual(sd.attrib["has_reward"], "true")
             self.assertIn("progress_cur", sd.attrib)
             self.assertIn("progress_total", sd.attrib)
+            self.assertEqual(
+                sd.attrib.get("collection_progress_display"),
+                f"{sd.attrib['progress_cur']}/{sd.attrib['progress_total']}",
+            )
             self.assertIsNotNone(cc.find("./reward_card"))
             self.assertIsNotNone(cc.find("./dynamic_filters"))
             rm1 = parse_xml(router.dispatch("arena_collection.reward_me", {"filter_team_name": "BAL"}, {})[0]).find("./response/collections")
@@ -2643,6 +2678,112 @@ class DiamondDynastyAuditFixTests(unittest.TestCase):
             reloaded = LocalProfile.from_name(tmp, "ach_claim")
             self.assertEqual(reloaded.stubs, stubs_before + 1250)
             self.assertEqual(len(reloaded.data["achievements_claimed"]), 5)
+
+    def test_roster_bio_sec_pos_and_arena_career_stats(self):
+        roster_zip = Path(__file__).resolve().parent / "content" / "live_roster.zip"
+        players = load_roster_players(str(roster_zip))
+        by_name = {(p["first_name"], p["last_name"]): p for p in players}
+
+        duda = by_name[("Lucas", "Duda")]
+        self.assertEqual(duda["age"], 29)
+        self.assertEqual(duda["height"], 76)
+        self.assertEqual(duda["weight"], 255)
+        self.assertEqual(duda["service_years"], 5)
+        self.assertTrue(duda["secondary_pos_lf"])
+        self.assertTrue(duda["secondary_pos_rf"])
+        self.assertFalse(duda["secondary_pos_1b"])
+        self.assertFalse(duda["secondary_pos_c"])
+
+        kershaw = by_name[("Clayton", "Kershaw")]
+        self.assertEqual(kershaw["age"], 27)
+        self.assertEqual(kershaw["height"], 75)
+        self.assertEqual(kershaw["weight"], 225)
+        self.assertEqual(kershaw["service_years"], 7)
+
+        zobrist = by_name[("Ben", "Zobrist")]
+        self.assertTrue(zobrist["secondary_pos_ss"])
+        self.assertTrue(zobrist["secondary_pos_lf"])
+        self.assertTrue(zobrist["secondary_pos_cf"])
+        self.assertTrue(zobrist["secondary_pos_rf"])
+        self.assertFalse(zobrist["secondary_pos_2b"])
+
+        norris = by_name[("Derek", "Norris")]
+        self.assertEqual(norris["season_2014"]["ab"], 385)
+        self.assertEqual(norris["season_2014"]["h"], 104)
+        self.assertEqual(norris["season_2014"]["hr"], 10)
+        self.assertEqual(norris["season_2014"]["rbi"], 55)
+        self.assertEqual(norris["season_2014"]["sb"], 2)
+        self.assertEqual(norris["season_2014"]["so"], 86)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = RosterStore(Path(__file__).resolve().parent / "content")
+            prof = LocalProfile.from_name(tmp, "stats_test", online_id="PS3Player")
+            # Simulate a legacy saved card lacking bio/historical fields in inventory.
+            prof.data["inventory"]["14452"] = {
+                "id": 14452,
+                "roster_player_id": 14452,
+                "first_name": "Lucas",
+                "last_name": "Duda",
+                "position": "1B",
+                "ovr": 76,
+            }
+            prof.data["inventory"]["14963"] = {
+                "id": 14963,
+                "roster_player_id": 14963,
+                "first_name": "Derek",
+                "last_name": "Norris",
+                "position": "C",
+                "ovr": 78,
+            }
+            prof.data["inventory"]["8913"] = {
+                "id": 8913,
+                "roster_player_id": 8913,
+                "first_name": "Clayton",
+                "last_name": "Kershaw",
+                "position": "P",
+                "role": "SP",
+                "is_pitcher": 1,
+                "ovr": 99,
+            }
+            prof.data["squad"]["lineup"] = [14452, 14963]
+            prof.data["squad"]["starters"] = [8913]
+            prof.save()
+            router = Router(prof, store, 10215)
+            router.dispatch("arena_team.create", {"name": "Mets Test", "abbreviation": "NYM"}, {})
+
+            ap_xml = router.dispatch("arena_team.view", {}, {})[0]
+            ap_root = parse_xml(ap_xml)
+            ap_map = {el.attrib["id"]: el.attrib for el in ap_root.findall("./response/arena_players/arena_player")}
+
+            duda_ap = ap_map["14452"]
+            self.assertEqual(duda_ap["age"], "29")
+            self.assertEqual(duda_ap["height"], "76")
+            self.assertEqual(duda_ap["weight"], "155")  # EBOOT stores lbs - 100
+            self.assertEqual(duda_ap["service_years"], "5")
+            self.assertEqual(duda_ap["secondary_pos_lf"], "true")
+            self.assertEqual(duda_ap["secondary_pos_rf"], "true")
+            self.assertEqual(duda_ap["career_stats"], "1:514,130,30,92,3,135|28:1618,402,74,245,5,436")
+            self.assertTrue(duda_ap["perm_stats"].startswith("B:153,514,130,27,0,30,74,92,135,69,"))
+
+            norris_ap = ap_map["14963"]
+            self.assertEqual(norris_ap["career_stats"], "1:385,104,10,55,2,86|28:858,211,26,119,12,223")
+            self.assertTrue(norris_ap["perm_stats"].startswith("B:127,385,104,19,1,10,46,55,86,54,"))
+
+            kershaw_ap = ap_map["8913"]
+            self.assertEqual(kershaw_ap["weight"], "125")
+            self.assertEqual(kershaw_ap["career_stats"], "1:39,595,21,3,0,239|28:380,4135,98,49,0,1445")
+            self.assertTrue(kershaw_ap["perm_stats"].startswith("P:27,21,3,0,"))
+            self.assertIn(",39,", kershaw_ap["perm_stats"])
+            self.assertIn(",239,595,", kershaw_ap["perm_stats"])
+
+            # arena_team.view_player & view_card both enrich cleanly
+            vp = parse_xml(router.dispatch("arena_team.view_player", {"id": "14452"}, {})[0]).find("./response/arena_player")
+            self.assertEqual(vp.attrib["career_stats"], "1:514,130,30,92,3,135|28:1618,402,74,245,5,436")
+            self.assertEqual(vp.attrib["weight"], "155")
+            self.assertTrue(vp.attrib["perm_stats"].startswith("B:153,514,130,27,0,30,74,92,135,69,"))
+
+            vc = parse_xml(router.dispatch("arena_player.view_card", {"id": "14452"}, {})[0]).find("./response/player")
+            self.assertEqual(vc.attrib["htwt_v"], "6'4\"/255 LBS")
 
 
 if __name__ == "__main__":

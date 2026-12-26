@@ -2225,6 +2225,105 @@ def _card_player_attributes_str(card):
     ))
 
 
+def _parse_ip_thirds(val):
+    if isinstance(val, int):
+        return max(0, val)
+    s = str(val or "0.0").strip()
+    if "." in s:
+        whole, frac = s.split(".", 1)
+        try:
+            return max(0, int(whole) * 3 + min(2, int(frac[:1] or 0)))
+        except ValueError:
+            return 0
+    try:
+        return max(0, int(s) * 3)
+    except ValueError:
+        return 0
+
+
+def _career_stats_tuple(stats, is_pitcher):
+    if not isinstance(stats, dict) or not stats:
+        return (0, 0, 0, 0, 0, 0)
+    if is_pitcher:
+        er = max(0, min(0xFFFF, int(stats.get("er", 0))))
+        ip_thirds = stats.get("ip_thirds")
+        outs = _parse_ip_thirds(ip_thirds if ip_thirds is not None else stats.get("ip", "0.0"))
+        outs = max(0, min(0xFFFF, int(outs)))
+        w = max(0, min(0xFFFF, int(stats.get("w", 0))))
+        l = max(0, min(0xFFFF, int(stats.get("l", 0))))
+        sv = max(0, min(0xFFFF, int(stats.get("sv", 0))))
+        so = max(0, min(0xFFFF, int(stats.get("so", 0))))
+        return (er, outs, w, l, sv, so)
+    return tuple(
+        max(0, min(0xFFFF, int(stats.get(k, 0))))
+        for k in ("ab", "h", "hr", "rbi", "sb", "so")
+    )
+
+
+def _arena_career_stats_str(card, is_pitcher):
+    """Serialize non-zero (slot, 6x uint16) PLR_CAREER_STATS rows for C++ hook."""
+    s2015 = _career_stats_tuple(card.get("season_2015") or {}, is_pitcher)
+    s2014 = _career_stats_tuple(card.get("season_2014") or {}, is_pitcher)
+    car = _career_stats_tuple(card.get("career_stats") or {}, is_pitcher)
+    if any(s2015) and any(car):
+        car = tuple(min(0xFFFF, a + b) for a, b in zip(car, s2015))
+    elif any(s2015) and not any(car):
+        car = tuple(min(0xFFFF, a + b) for a, b in zip(s2014, s2015))
+    parts = []
+    for slot, vals in ((0, s2015), (1, s2014), (28, car)):
+        if any(vals):
+            parts.append(f"{slot}:" + ",".join(str(v) for v in vals))
+    return "|".join(parts)
+
+
+def _arena_perm_stats_str(card, is_pitcher):
+    """Serialize 2014 PERM_STATS row for C++ hook (PlayerCard reads PERM_STATS for 2014)."""
+    s2014 = card.get("season_2014") or {}
+    if not isinstance(s2014, dict) or not s2014:
+        return ""
+    if is_pitcher:
+        ip_thirds = _parse_ip_thirds(
+            s2014.get("ip_thirds") if s2014.get("ip_thirds") is not None else s2014.get("ip", "0.0")
+        )
+        vals = (
+            max(0, min(0xFF, int(s2014.get("g", 0)))),
+            max(0, min(0xFF, int(s2014.get("w", 0)))),
+            max(0, min(0xFF, int(s2014.get("l", 0)))),
+            max(0, min(0xFF, int(s2014.get("sv", 0)))),
+            max(0, min(0xFFFF, int(s2014.get("hits", 0)))),
+            max(0, min(0xFFFF, int(s2014.get("er", 0)))),
+            max(0, min(0xFF, int(s2014.get("bb", 0)))),
+            max(0, min(0xFFFF, int(s2014.get("so", 0)))),
+            max(0, min(0xFFFF, int(ip_thirds))),
+            max(0, min(0xFF, int(s2014.get("hr", 0)))),
+        )
+        return "P:" + ",".join(str(v) for v in vals) if any(vals) else ""
+    h = max(0, min(0xFFFF, int(s2014.get("h", 0))))
+    doubles = max(0, min(0xFF, int(s2014.get("doubles", 0))))
+    triples = max(0, min(0xFF, int(s2014.get("triples", 0))))
+    hr = max(0, min(0xFF, int(s2014.get("hr", 0))))
+    tb = max(0, min(0xFFFF, int(s2014.get("tb", 0))))
+    if tb == 0 and h > 0:
+        tb = min(0xFFFF, h + doubles + 2 * triples + 3 * hr)
+    vals = (
+        max(0, min(0xFF, int(s2014.get("g", 0)))),
+        max(0, min(0xFFFF, int(s2014.get("ab", 0)))),
+        h,
+        doubles,
+        triples,
+        hr,
+        max(0, min(0xFFFF, int(s2014.get("r", 0)))),
+        max(0, min(0xFFFF, int(s2014.get("rbi", 0)))),
+        max(0, min(0xFFFF, int(s2014.get("so", 0)))),
+        max(0, min(0xFF, int(s2014.get("bb", 0)))),
+        max(0, min(0xFF, int(s2014.get("hbp", 0)))),
+        max(0, min(0xFF, int(s2014.get("sf", 0)))),
+        tb,
+        max(0, min(0xFF, int(s2014.get("sb", 0)))),
+    )
+    return "B:" + ",".join(str(v) for v in vals) if any(vals) else ""
+
+
 def _arena_player_attrs(card, *, is_active, rwodh_pos=-1, rwodh_ord=-1, role=0,
                         pitching_role=None, pitching_position=None, jersey_number=None):
     cid = int(card.get("id", 0))
@@ -2242,16 +2341,29 @@ def _arena_player_attrs(card, *, is_active, rwodh_pos=-1, rwodh_ord=-1, role=0,
         pos_code = 2
 
     raw_pos = str(card.get("position", "")).strip().upper()
-    sec_pos = {
-        "secondary_pos_c": "false",
-        "secondary_pos_1b": "true" if raw_pos == "IF" else "false",
-        "secondary_pos_2b": "false",
-        "secondary_pos_3b": "true" if raw_pos == "IF" else "false",
-        "secondary_pos_ss": "true" if raw_pos == "IF" else "false",
-        "secondary_pos_lf": "true" if raw_pos == "OF" else "false",
-        "secondary_pos_cf": "false",
-        "secondary_pos_rf": "true" if raw_pos == "OF" else "false",
-    }
+    sec_keys = (
+        "secondary_pos_c",
+        "secondary_pos_1b",
+        "secondary_pos_2b",
+        "secondary_pos_3b",
+        "secondary_pos_ss",
+        "secondary_pos_lf",
+        "secondary_pos_cf",
+        "secondary_pos_rf",
+    )
+    if any(k in card for k in sec_keys):
+        sec_pos = {k: _bool_str(bool(card.get(k, False))) for k in sec_keys}
+    else:
+        sec_pos = {
+            "secondary_pos_c": "false",
+            "secondary_pos_1b": "true" if raw_pos == "IF" else "false",
+            "secondary_pos_2b": "false",
+            "secondary_pos_3b": "true" if raw_pos == "IF" else "false",
+            "secondary_pos_ss": "true" if raw_pos == "IF" else "false",
+            "secondary_pos_lf": "true" if raw_pos == "OF" else "false",
+            "secondary_pos_cf": "false",
+            "secondary_pos_rf": "true" if raw_pos == "OF" else "false",
+        }
 
     raw_jnum = card.get("jersey_number")
     try:
@@ -2287,7 +2399,7 @@ def _arena_player_attrs(card, *, is_active, rwodh_pos=-1, rwodh_ord=-1, role=0,
         "first_name": first_name,
         "last_name": last_name,
         "age": int(card.get("age", 25)),
-        "weight": int(card.get("weight", 205)),
+        "weight": max(0, int(card.get("weight", 205)) - 100),
         "height": int(card.get("height", 73)),
         "skin_tone": int(card.get("skin_tone", 2)),
         "position": pos_code,
@@ -2322,6 +2434,12 @@ def _arena_player_attrs(card, *, is_active, rwodh_pos=-1, rwodh_ord=-1, role=0,
         "player_stats": str(max(0, min(100, int(card.get("energy", 100))))),
         "player_attributes": _card_player_attributes_str(card),
     }
+    career_str = _arena_career_stats_str(card, is_pitcher=is_pitcher)
+    if career_str:
+        attrs["career_stats"] = career_str
+    perm_str = _arena_perm_stats_str(card, is_pitcher=is_pitcher)
+    if perm_str:
+        attrs["perm_stats"] = perm_str
     if pitching_role is not None and pitching_position is not None:
         attrs["pitching_role"] = int(pitching_role)
         attrs["pitching_position"] = int(pitching_position)
@@ -2337,7 +2455,7 @@ def _attribute_names_xml():
     return elem("attribute_names", text="|".join(ARENA_ATTRIBUTE_NAMES))
 
 
-def arena_players_xml(profile):
+def arena_players_xml(profile, roster_players=None):
     """Serialize <arena_players total="N"> matching BCUS00236 parsers."""
     inv = profile.data.get("inventory", {})
     squad = profile.data.get("squad", {})
@@ -2350,6 +2468,7 @@ def arena_players_xml(profile):
         if not card or key in seen:
             return
         seen.add(key)
+        card = _enrich_card_from_roster(card, roster_players)
         jersey = ((len(rows) * 3 + 7) % 99) + 1
         rows.append(elem("arena_player", _arena_player_attrs(card, jersey_number=jersey, **kw)))
 
@@ -2433,8 +2552,8 @@ def arena_players_xml(profile):
     return elem("arena_players", {"total": len(rows), "attribute_names": "|".join(ARENA_ATTRIBUTE_NAMES), "stat_names": "energy"}, "".join(rows))
 
 
-def roster_xml(profile):
-    return arena_players_xml(profile)
+def roster_xml(profile, roster_players=None):
+    return arena_players_xml(profile, roster_players=roster_players)
 
 
 def _pack_item_attrs(pack):
@@ -3509,6 +3628,33 @@ def _game_summary_xml(profile, game_entry=None):
 # Game History, Dynasty Player & Inventory helpers
 # ---------------------------------------------------------------------------
 
+def _enrich_card_from_roster(card, roster_players=None):
+    if not card or not roster_players:
+        return card
+    bio_keys = (
+        "age", "height", "weight", "service_years",
+        "secondary_pos_c", "secondary_pos_1b", "secondary_pos_2b", "secondary_pos_3b",
+        "secondary_pos_ss", "secondary_pos_lf", "secondary_pos_cf", "secondary_pos_rf",
+    )
+    if card.get("season_2014") and card.get("career_stats") and all(k in card for k in bio_keys):
+        return card
+    rid = int(card.get("roster_player_id", card.get("id", -1)))
+    if rid <= 0:
+        return card
+    for p in roster_players:
+        if int(p.get("roster_player_id", -1)) == rid or int(p.get("id", -1)) == rid:
+            merged = copy.copy(card)
+            if p.get("season_2014") and not merged.get("season_2014"):
+                merged["season_2014"] = p["season_2014"]
+            if p.get("career_stats") and not merged.get("career_stats"):
+                merged["career_stats"] = p["career_stats"]
+            for k in bio_keys:
+                if k not in merged and k in p:
+                    merged[k] = p[k]
+            return merged
+    return card
+
+
 def _resolve_card_any(profile, params, roster_players=None):
     params = params or {}
     for key in ("roster_player_id", "id", "player_id", "roster_id", "item_id"):
@@ -3518,14 +3664,14 @@ def _resolve_card_any(profile, params, roster_players=None):
         target = str(raw).strip()
         inv = profile.data.get("inventory", {})
         if target in inv:
-            return inv[target]
+            return _enrich_card_from_roster(inv[target], roster_players)
         try:
             target_int = int(target)
         except ValueError:
             continue
         for card in inv.values():
             if int(card.get("roster_player_id", -1)) == target_int or int(card.get("id", -1)) == target_int:
-                return card
+                return _enrich_card_from_roster(card, roster_players)
         dd_plr = profile.data.get("dd_player")
         if dd_plr and (int(dd_plr.get("id", -1)) == target_int or int(dd_plr.get("roster_player_id", -1)) == target_int):
             return dd_plr
@@ -3624,7 +3770,7 @@ def _player_card_xml(card, tag="player"):
     pos_label = str(card.get("role") or "SP").upper() if is_pit else str(card.get("position") or "1B").upper()
     attrs = copy.copy(card)
     raw_pitches = list(card.get("pitch_types") or [])
-    for list_k in ("pitch_types", "pitch_controls", "pitch_velocities", "pitch_breaks"):
+    for list_k in ("pitch_types", "pitch_controls", "pitch_velocities", "pitch_breaks", "season_2014", "career_stats"):
         attrs.pop(list_k, None)
     pitch_attrs = {}
     for idx in range(5):
@@ -3673,6 +3819,10 @@ def _player_card_xml(card, tag="player"):
         if isinstance(v, bool):
             attrs[k] = "true" if v else "false"
     # Sibling <statbars><statpage><column header="..."><stat name="..." value="..."/>
+    # Plus <statgrid><statcol header="..."><stat name="..." value="..."/></statcol> x 7 columns
+    # matching dd_PlayerCard: online[arenapc][statgrid][statcol][0..6][stat][0..2][name|value].
+    s2014 = card.get("season_2014") or {}
+    car = card.get("career_stats") or {}
     if is_pit:
         col1_hdr = "PITCHING"
         col1_stats = (
@@ -3686,7 +3836,15 @@ def _player_card_xml(card, tag="player"):
             ("VELOCITY", int(card.get("velocity", 70))),
             ("BREAK", int(card.get("movement", 70))),
         )
-        grid_stats = (("W", 0), ("L", 0), ("ERA", "0.00"), ("SO", 0), ("IP", "0.0"), ("WHIP", "0.00"), ("SV", 0))
+        grid_cols = (
+            ("W",    (0,      int(s2014.get("w", 0)),         int(car.get("w", 0)))),
+            ("L",    (0,      int(s2014.get("l", 0)),         int(car.get("l", 0)))),
+            ("ERA",  ("0.00", s2014.get("era", "0.00"),       car.get("era", "0.00"))),
+            ("IP",   ("0.0",  s2014.get("ip", "0.0"),         car.get("ip", "0.0"))),
+            ("SO",   (0,      int(s2014.get("so", 0)),        int(car.get("so", 0)))),
+            ("SV",   (0,      int(s2014.get("sv", 0)),        int(car.get("sv", 0)))),
+            ("ER",   (0,      int(s2014.get("er", 0)),        int(car.get("er", 0)))),
+        )
     else:
         col1_hdr = "HITTING"
         col1_stats = (
@@ -3700,7 +3858,15 @@ def _player_card_xml(card, tag="player"):
             ("SPEED", int(card.get("speed", 65))),
             ("STEAL", int(card.get("baserunning_ability", 55))),
         )
-        grid_stats = (("AVG", ".000"), ("HR", 0), ("RBI", 0), ("SB", 0), ("OBP", ".000"), ("SLG", ".000"), ("OPS", ".000"))
+        grid_cols = (
+            ("AVG", (".000", s2014.get("avg", ".000"), car.get("avg", ".000"))),
+            ("HR",  (0,      int(s2014.get("hr", 0)),  int(car.get("hr", 0)))),
+            ("RBI", (0,      int(s2014.get("rbi", 0)), int(car.get("rbi", 0)))),
+            ("SB",  (0,      int(s2014.get("sb", 0)),  int(car.get("sb", 0)))),
+            ("H",   (0,      int(s2014.get("h", 0)),   int(car.get("h", 0)))),
+            ("AB",  (0,      int(s2014.get("ab", 0)),  int(car.get("ab", 0)))),
+            ("SO",  (0,      int(s2014.get("so", 0)),  int(car.get("so", 0)))),
+        )
     col2_stats = (
         ("FIELDING", int(card.get("fielding_ability", 65))),
         ("ARM STR", int(card.get("arm_strength", 65))),
@@ -3710,7 +3876,15 @@ def _player_card_xml(card, tag="player"):
     col1_xml = elem("column", {"header": col1_hdr}, "".join(elem("stat", {"name": n, "value": v}) for n, v in col1_stats))
     col2_xml = elem("column", {"header": "FIELDING"}, "".join(elem("stat", {"name": n, "value": v}) for n, v in col2_stats))
     statbars = elem("statbars", children=elem("statpage", {"name": "ATTRIBUTES"}, col1_xml + col2_xml))
-    statgrid = elem("statgrid", children=elem("statcol", {"header": "CAREER"}, "".join(elem("stat", {"name": n, "value": v}) for n, v in grid_stats)))
+    row_labels = ("2015", "2014", "CAR")
+    statcols_xml = "".join(
+        elem("statcol", {"header": col_name}, "".join(
+            elem("stat", {"name": f"{row_lbl} {col_name}", "value": row_vals[r_idx]})
+            for r_idx, row_lbl in enumerate(row_labels)
+        ))
+        for col_name, row_vals in grid_cols
+    )
+    statgrid = elem("statgrid", children=statcols_xml)
     return elem(tag, attrs) + statbars + statgrid
 
 
@@ -4171,6 +4345,7 @@ def collections_view_xml(profile, params, roster_players=None):
             "progress_cur": owned_count,
             "progress_total": total_cards,
             "progress_text": f"{owned_count}/{total_cards}",
+            "collection_progress_display": f"{owned_count}/{total_cards}",
             "has_reward": "true",
             "can_reward": "true" if can_reward else "false",
             "claimed": "true" if claimed else "false",
@@ -5135,11 +5310,11 @@ def handle_dd_route(route, profile, params, files, catalog_items=None, roster_pl
     """Handle Diamond Dynasty / inventory / marketplace / game_player routes."""
     if route == "arena_team.create":
         profile.update_team(params, files, mark_created=True)
-        return team_xml(profile) + arena_players_xml(profile)
+        return team_xml(profile) + arena_players_xml(profile, roster_players=roster_players)
 
     if route in ("arena_team.edit_team", "arena_team.update_uniform", "arena_team.upload_creation"):
         profile.update_team(params, files, mark_created=profile.has_team())
-        return team_xml(profile) + (arena_players_xml(profile) if profile.has_team() else "")
+        return team_xml(profile) + (arena_players_xml(profile, roster_players=roster_players) if profile.has_team() else "")
 
     if route == "arena_team.clear":
         profile.data["team"] = default_team()
@@ -5153,7 +5328,7 @@ def handle_dd_route(route, profile, params, files, catalog_items=None, roster_pl
             return xi_team_xml(xi) + xi_arena_players_xml(xi, roster_players)
         if not profile.has_team():
             return ""
-        return team_xml(profile) + arena_players_xml(profile)
+        return team_xml(profile) + arena_players_xml(profile, roster_players=roster_players)
 
     if route == "arena_team.view_by_team":
         if "team_id" in params:
@@ -5167,7 +5342,7 @@ def handle_dd_route(route, profile, params, files, catalog_items=None, roster_pl
         xi = get_xi_cpu_team(req_tid)
         if xi is not None:
             return xi_team_xml(xi) + xi_arena_players_xml(xi, roster_players)
-        return team_xml(profile) + arena_players_xml(profile)
+        return team_xml(profile) + arena_players_xml(profile, roster_players=roster_players)
 
     if route == "arena_team.find_xi_teams":
         return find_xi_teams_xml(roster_players=roster_players)

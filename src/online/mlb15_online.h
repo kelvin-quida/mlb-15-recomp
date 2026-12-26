@@ -20,6 +20,7 @@ extern "C" {
 
 int  mlb15_online_is_enabled(void);
 void mlb15_online_register_hle(void);
+void mlb15_online_post_arena_player(unsigned int player_ea, unsigned int xml_ea);
 
 #ifdef __cplusplus
 }
