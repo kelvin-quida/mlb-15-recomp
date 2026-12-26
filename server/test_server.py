@@ -2246,10 +2246,10 @@ class DiamondDynastyAuditFixTests(unittest.TestCase):
             fd = parse_xml(router.dispatch("arena_player.feed", {"card_ids": "88888"}, {})[0]).find("./response/arena_player")
             self.assertGreaterEqual(int(fd.attrib["ovr"]), ovr_before)
 
-            # Equip & unequip item
-            eq = parse_xml(router.dispatch("arena_player.equip_item", {"slot": "1", "item_id": "2001"}, {})[0]).find("./response")
+            # Equip & unequip item (PS3 client sends 0-based slot 0..4; view_items returns 1-based item_id_1..5)
+            eq = parse_xml(router.dispatch("arena_player.equip_item", {"slot": "0", "item_id": "2001"}, {})[0]).find("./response")
             self.assertEqual(eq.find("./items").attrib["item_id_1"], "2001")
-            ueq = parse_xml(router.dispatch("arena_player.unequip_item", {"slot": "1"}, {})[0]).find("./response")
+            ueq = parse_xml(router.dispatch("arena_player.unequip_item", {"slot": "0"}, {})[0]).find("./response")
             self.assertEqual(ueq.find("./items").attrib["item_id_1"], "0")
 
             # Inventory unpaginated vs paginated & filtered + items.total_pages
@@ -3287,6 +3287,270 @@ class DiamondDynastyAuditFixTests(unittest.TestCase):
             reloaded = LocalProfile.from_name(tmp, "real_100014", online_id="PS3Player", roster_players=roster)
             self.assertEqual(reloaded.data["inventory"]["14452"]["season_2015"]["so"], 1)
             self.assertEqual(reloaded.data["inventory"]["15512"]["season_2015"]["l"], 1)
+
+    def test_step3_dd_player_equipment_bonuses_appearances_and_player_xml(self):
+        from dd import load_catalog_items
+
+        content_dir = Path(__file__).resolve().parent / "content"
+        item_xml = content_dir / "item_data.xml"
+        catalog = load_catalog_items(content_dir) if item_xml.is_file() else [
+            {"id": 10000, "item_id": 10000, "type_id": 2, "name": "MLB Authentic Cut Maple", "slot_type_id": 0, "rarity_id": 3, "bonuses": [[3, 4], [1, 4]], "quantity": 1},
+            {"id": 10003, "item_id": 10003, "type_id": 2, "name": "Pro Flare", "slot_type_id": 2, "rarity_id": 4, "bonuses": [[17, 14], [22, 7]], "quantity": 1},
+            {"id": 10009, "item_id": 10009, "type_id": 2, "name": "Advanced Pro Elite", "slot_type_id": 3, "rarity_id": 4, "bonuses": [[12, 7], [18, 10], [24, 15]], "quantity": 1},
+        ]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            httpd, state = create_server(
+                port=0,
+                fls_port=0,
+                profile_dir=tmp,
+                profile_name="step3_dd",
+                online_id="Step3User",
+                stubs=1000,
+                roster_source=content_dir if item_xml.is_file() else None,
+            )
+            if not item_xml.is_file():
+                state.router.catalog_items = catalog
+            port = httpd.server_address[1]
+            prof = state.profile
+            prof.data["team"]["created"] = True
+            prof.save()
+            router = state.router
+            t = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t.start()
+            try:
+                base = f"http://127.0.0.1:{port}"
+                # Before creating DD player, player.xml returns total=0
+                with urllib.request.urlopen(f"{base}/arena_teams_data/10001/player.xml", timeout=5) as resp:
+                    root = parse_xml(resp.read())
+                    self.assertEqual(root.find("./response/arena_players").attrib["total"], "0")
+
+                # 1. Create DD player with real PS3 params (including pitch_1_type..pitch_5_type)
+                router.dispatch("arena_player.create_dd_player", {
+                    "first_name": "Alex", "last_name": "Mercer",
+                    "first_name_id": "12", "last_name_id": "34",
+                    "position": "CF", "bat_hand": "2", "throw_hand": "1",
+                    "age": "23", "jersey_number": "27",
+                    "height": "75", "weight": "215", "skin_tone": "4",
+                    "pitch_1_type": "0", "pitch_2_type": "3", "pitch_3_type": "4",
+                    "pitch_4_type": "6", "pitch_5_type": "8",
+                }, {})
+                dd_p = prof.data["dd_player"]
+                self.assertEqual(dd_p["id"], 99001)
+                self.assertEqual(dd_p["roster_player_id"], -1)
+                self.assertEqual((dd_p["position"], dd_p["bats"], dd_p["throws"]), ("CF", "S", "L"))
+                self.assertEqual((dd_p["height"], dd_p["weight"], dd_p["skin_tone"], dd_p["jersey_number"]), (75, 215, 4, 27))
+                self.assertEqual(dd_p["pitch_types"], [0, 3, 4, 6, 8])
+
+                # Ensure arena_team.view exposes roster_player_id="-1" and pitches
+                tv_root = parse_xml(router.dispatch("arena_team.view", {"player_id": "10001"}, {})[0])
+                tv_dd = next(
+                    el for el in tv_root.findall("./response/arena_players/arena_player")
+                    if el.attrib["id"] == "99001"
+                )
+                self.assertEqual(tv_dd.attrib["roster_player_id"], "-1")
+                self.assertEqual(tv_dd.attrib["pitch_type_1"], "0")
+                self.assertEqual(tv_dd.attrib["pitch_type_3"], "4")
+                self.assertEqual(tv_dd.attrib["pitch_type_5"], "8")
+
+                # arena_team.view_player with sentinel roster_player_id=-1 resolves DD player
+                vp_dd = parse_xml(
+                    router.dispatch("arena_team.view_player", {"roster_player_id": "-1"}, {})[0]
+                ).find("./response/arena_player")
+                self.assertEqual(vp_dd.attrib["id"], "99001")
+                self.assertEqual(vp_dd.attrib["roster_player_id"], "-1")
+
+                # DD tab in My Squad emits roster_player_id=-1 and all positions 0..8
+                dd_tab = parse_xml(
+                    router.dispatch("arena_squad.view_inventory", {"filter_pos_name": "DD"}, {})[0]
+                ).find("./response/arena_cards/arena_card")
+                self.assertEqual(dd_tab.attrib["id"], "99001")
+                self.assertEqual(dd_tab.attrib["roster_player_id"], "-1")
+                self.assertEqual(dd_tab.attrib["all_positions"], "0,1,2,3,4,5,6,7,8")
+
+                # Assign works with both 99001 and sentinel -1
+                router.dispatch("arena_squad.assign_player", {"type": "bench", "slot": "0", "roster_id": "-1"}, {})
+                self.assertEqual(prof.data["squad"]["bench"][0], 99001)
+                router.dispatch("arena_squad.assign_player", {"type": "bench", "slot": "0", "roster_id": "99001"}, {})
+                self.assertEqual(prof.data["squad"]["bench"][0], 99001)
+
+                # Update appearances with id="-1", JSON arena_player_appearances, anim_*, and pitch_type_1
+                router.dispatch("arena_player.update_appearances", {
+                    "id": "-1",
+                    "jersey_number": "42",
+                    "bats": "L",
+                    "anim_walkup": "12",
+                    "pitch_type_1": "2",
+                    "arena_player_appearances": '{"player":{"head_shape":3,"hair_style":7}}',
+                }, {})
+                reloaded = LocalProfile.from_name(tmp, "step3_dd")
+                self.assertEqual(reloaded.data["dd_player"]["jersey_number"], 42)
+                self.assertEqual(reloaded.data["dd_player"]["bats"], "L")
+                self.assertEqual(reloaded.data["dd_player"]["anim_walkup"], 12)
+                self.assertEqual(reloaded.data["dd_player"]["pitch_types"][0], 2)
+                self.assertEqual(reloaded.data["dd_player"]["appearance_dict"], {"head_shape": 3, "hair_style": 7})
+
+                tv_app_root = parse_xml(router.dispatch("arena_team.view", {"player_id": "10001"}, {})[0])
+                tv_ap = tv_app_root.find("./response/arena_players")
+                self.assertEqual(tv_ap.attrib["appearance_names"], "head_shape|hair_style")
+                tv_dd2 = next(el for el in tv_ap.findall("./arena_player") if el.attrib["id"] == "99001")
+                self.assertEqual(tv_dd2.attrib["player_appearances"], "3|7")
+                self.assertEqual(tv_dd2.attrib["anim_walkup"], "12")
+                self.assertEqual(tv_dd2.attrib["pitch_type_1"], "2")
+
+                # 2. Feed via card_ids AND players consumes non-squad cards & protects squad cards
+                squad_cid = str(prof.data["squad"]["lineup"][0])
+                prof.data["inventory"]["77701"] = {"id": 77701, "roster_player_id": 77701, "first_name": "Fodder", "last_name": "One", "position": "1B", "ovr": 75, "sell_price": 100, "quantity": 1}
+                prof.data["inventory"]["77702"] = {"id": 77702, "roster_player_id": 77702, "first_name": "Fodder", "last_name": "Two", "position": "RF", "ovr": 85, "sell_price": 300, "quantity": 1}
+                prof.save()
+                base_ovr_before = int(prof.data["dd_player"]["base_attrs"]["ovr"])
+                router.dispatch("arena_player.feed", {"card_ids": f"77701,{squad_cid}"}, {})
+                self.assertNotIn("77701", prof.data["inventory"])
+                self.assertIn(squad_cid, prof.data["inventory"])
+                self.assertGreater(int(prof.data["dd_player"]["base_attrs"]["ovr"]), base_ovr_before)
+
+                base_ovr_mid = int(prof.data["dd_player"]["base_attrs"]["ovr"])
+                router.dispatch("arena_player.feed", {"players": "77702"}, {})
+                self.assertNotIn("77702", prof.data["inventory"])
+                self.assertGreater(int(prof.data["dd_player"]["base_attrs"]["ovr"]), base_ovr_mid)
+
+                # Snapshot exact base attrs before equipping gear
+                snap = dict(prof.data["dd_player"]["base_attrs"])
+
+                # 3. Verify inventory.view returns full item_data.xml metadata tables + catalog Equipment/Partnerships
+                prof.data.setdefault("items", {})["10000"] = dict(next(it for it in catalog if int(it["id"]) == 10000), quantity=2)
+                prof.save()
+                inv_sync_resp = parse_xml(router.dispatch("inventory.view", {}, {})[0]).find("./response")
+                for meta_tag in ("brands", "rarities", "slot_types", "specials", "attribute_types", "partnership_bonuses"):
+                    self.assertIsNotNone(inv_sync_resp.find(f"./{meta_tag}"), f"missing {meta_tag}")
+                inv_items_by_id = {
+                    el.attrib["id"]: el.attrib
+                    for el in inv_sync_resp.findall("./items/item")
+                    if el.attrib.get("type_id") in ("2", "3")
+                }
+                self.assertIn("10000", inv_items_by_id)
+                self.assertEqual(inv_items_by_id["10000"]["quantity"], "2")
+                self.assertEqual(inv_items_by_id["10000"]["slot_type_id"], "0")
+                self.assertIn("brand_id", inv_items_by_id["10000"])
+                self.assertIn("style_name", inv_items_by_id["10000"])
+                self.assertEqual(inv_items_by_id["10000"]["attribute_0_id"], "3")
+                self.assertEqual(inv_items_by_id["10000"]["attribute_0_value"], "4")
+                self.assertIn("10003", inv_items_by_id)
+                self.assertEqual(inv_items_by_id["10003"]["quantity"], "0")
+
+                # 4. Equip real item_data.xml items (0-based slot 0..4 + auto-slot from slot_type_id)
+                router.dispatch("arena_player.equip_item", {"slot": "0", "item_id": "10000"}, {})  # Bat (slot 0 -> item_id_1): +4 CON, +4 PWR
+                router.dispatch("arena_player.equip_item", {"slot": "2", "item_id": "10003"}, {})  # Glove (slot 2 -> item_id_3): +14 FLD, +7 H/9
+                eq_resp = parse_xml(router.dispatch("arena_player.equip_item", {"item_id": "10009"}, {})[0]).find("./response/items")  # Cleats (slot_type=3 -> item_id_4): +7 SPD, +10 REA, +15 K/9
+                self.assertEqual(eq_resp.attrib["item_id_1"], "10000")
+                self.assertEqual(eq_resp.attrib["item_id_3"], "10003")
+                self.assertEqual(eq_resp.attrib["item_id_4"], "10009")
+
+                dd_eff = prof.data["dd_player"]
+                self.assertEqual(dd_eff["contact_left"], min(99, snap["contact_left"] + 4))
+                self.assertEqual(dd_eff["power_right"], min(99, snap["power_right"] + 4))
+                self.assertEqual(dd_eff["fielding_ability"], min(99, snap["fielding_ability"] + 14))
+                self.assertEqual(dd_eff["speed"], min(99, snap["speed"] + 7))
+                self.assertEqual(dd_eff["reaction_time"], min(99, snap["reaction_time"] + 10))
+                self.assertGreater(dd_eff["ovr"], snap["ovr"])
+
+                # Verify view_card exposes boosted attrs
+                vc = parse_xml(router.dispatch("arena_player.view_card", {"id": "99001"}, {})[0]).find("./response/player")
+                self.assertEqual(int(vc.attrib["fielding_ability"]), dd_eff["fielding_ability"])
+
+                # 4. /arena_teams_data/10001/player.xml and /player.xml return DD player (< 8192B), 20001 returns total=0
+                for ppath in ("/arena_teams_data/10001/player.xml", "/player.xml"):
+                    with urllib.request.urlopen(f"{base}{ppath}", timeout=5) as resp:
+                        raw = resp.read()
+                        self.assertLess(len(raw), 8192)
+                        ap_el = parse_xml(raw).find("./response/arena_players")
+                        self.assertEqual(ap_el.attrib["total"], "1")
+                        self.assertEqual(ap_el.attrib["appearance_names"], "head_shape|hair_style")
+                        dp_el = ap_el.find("./arena_player")
+                        self.assertEqual(dp_el.attrib["id"], "99001")
+                        self.assertEqual(dp_el.attrib["roster_player_id"], "-1")
+                        self.assertEqual(dp_el.attrib["player_appearances"], "3|7")
+                        self.assertEqual(dp_el.attrib["anim_walkup"], "12")
+                        self.assertEqual(dp_el.attrib["pitch_type_1"], "2")
+                with urllib.request.urlopen(f"{base}/arena_teams_data/20001/player.xml", timeout=5) as resp:
+                    self.assertEqual(parse_xml(resp.read()).find("./response/arena_players").attrib["total"], "0")
+
+                # Unequip all (0-based slots 0, 2, 3) restores exact base_attrs with zero drift
+                router.dispatch("arena_player.unequip_item", {"slot": "0"}, {})
+                router.dispatch("arena_player.unequip_item", {"slot": "2"}, {})
+                ueq_last = parse_xml(router.dispatch("arena_player.unequip_item", {"slot": "3"}, {})[0]).find("./response/items")
+                self.assertEqual(ueq_last.attrib["item_id_1"], "0")
+                self.assertEqual(ueq_last.attrib["item_id_3"], "0")
+                self.assertEqual(ueq_last.attrib["item_id_4"], "0")
+                dd_restored = prof.data["dd_player"]
+                for attr in ("ovr", "contact_left", "power_right", "fielding_ability", "speed", "reaction_time"):
+                    self.assertEqual(dd_restored[attr], snap[attr])
+
+                # 5. arena_player.release removes non-squad card & pays Stubs, protects squad & DD player
+                prof.data["inventory"]["77703"] = {"id": 77703, "roster_player_id": 77703, "first_name": "Bench", "last_name": "Guy", "position": "2B", "ovr": 70, "sell_price": 125, "quantity": 1}
+                prof.save()
+                stubs_before = prof.stubs
+                router.dispatch("arena_player.release", {"id": "77703"}, {})
+                self.assertNotIn("77703", prof.data["inventory"])
+                self.assertEqual(prof.stubs, stubs_before + 125)
+                # Protected
+                router.dispatch("arena_player.release", {"id": squad_cid}, {})
+                router.dispatch("arena_player.release", {"id": "99001"}, {})
+                self.assertIn(squad_cid, prof.data["inventory"])
+                self.assertIn("99001", prof.data["inventory"])
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+                state.fls_server.shutdown()
+
+    def test_dd_player_pool_cap_and_legacy_migration(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # Seed a legacy profile where dd_player had roster_player_id=99001 and 160 inventory cards
+            seed = LocalProfile.from_name(tmp, "legacy_dd")
+            seed.data["team"]["created"] = True
+            legacy_dd = {
+                "id": 99001,
+                "roster_player_id": 99001,
+                "first_name": "Kelvin",
+                "last_name": "Quida",
+                "position": "SS",
+                "ovr": 70,
+                "is_dd_player": True,
+                "is_pitcher": 0,
+            }
+            seed.data["dd_player"] = legacy_dd
+            seed.data["inventory"]["99001"] = dict(legacy_dd)
+            for i in range(160):
+                cid = 80000 + i
+                seed.data["inventory"][str(cid)] = {
+                    "id": cid,
+                    "roster_player_id": cid,
+                    "first_name": f"Extra{i}",
+                    "last_name": "Card",
+                    "position": "1B",
+                    "ovr": 65,
+                    "quantity": 1,
+                }
+            seed.save()
+
+            # Reload triggers _migrate_legacy_data
+            migrated = LocalProfile.from_name(tmp, "legacy_dd")
+            self.assertEqual(migrated.data["dd_player"]["roster_player_id"], -1)
+            self.assertEqual(migrated.data["inventory"]["99001"]["roster_player_id"], -1)
+            self.assertEqual(len(migrated.data["dd_player"]["pitch_types"]), 5)
+
+            router = Router(migrated, RosterStore(), 10215)
+            ap = parse_xml(
+                router.dispatch("arena_team.view", {"player_id": "10001"}, {})[0]
+            ).find("./response/arena_players")
+            players = ap.findall("./arena_player")
+            self.assertLessEqual(int(ap.attrib["total"]), 64)
+            self.assertEqual(len(players), int(ap.attrib["total"]))
+            active = [p for p in players if p.attrib["is_active"] == "true"]
+            self.assertEqual(len(active), 25)
+            dd_matches = [p for p in players if p.attrib["roster_player_id"] == "-1"]
+            self.assertEqual(len(dd_matches), 1)
+            self.assertEqual(dd_matches[0].attrib["id"], "99001")
 
 
 if __name__ == "__main__":

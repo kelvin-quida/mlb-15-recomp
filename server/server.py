@@ -18,7 +18,7 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from dd import DEFAULT_STUBS, DEFAULT_TICKETS, LocalProfile, get_logo_bytes_for_team, team_xml_for_id
+from dd import DEFAULT_STUBS, DEFAULT_TICKETS, LocalProfile, dd_player_xml_for_team, get_logo_bytes_for_team, team_xml_for_id
 from fls import FLSServer
 from rosters import RosterStore
 from routes import KNOWN_ROUTES, Router
@@ -173,7 +173,13 @@ def make_handler(state):
                 team_id = int(player_xml_match.group(1)) if player_xml_match.group(1) is not None else state.profile.player_id
                 with state.lock:
                     state.request_count += 1
-                    xml_body = envelope(elem("arena_players", {"total": 0}))
+                    xml_body = envelope(
+                        dd_player_xml_for_team(
+                            state.profile,
+                            team_id,
+                            catalog_items=state.router.catalog_items,
+                        )
+                    )
                 state.log(f"PLAYER_XML team_id={team_id} ({len(xml_body)}B)")
                 extra = {
                     "Set-Cookie": f"_mlb15_session={state.router.session_uuid}; Path=/",

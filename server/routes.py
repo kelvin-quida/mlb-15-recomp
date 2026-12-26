@@ -4,7 +4,7 @@ import datetime
 import hashlib
 import uuid
 
-from dd import get_xi_cpu_team, handle_dd_route, load_catalog_items
+from dd import get_xi_cpu_team, handle_dd_route, load_catalog_items, load_item_metadata_xml
 from xml_proto import MLB15_DEFAULT_FLS_KEY, bounded_int, elem, envelope, xml_text
 
 # Complete set of dotted service routes discovered in BCUS00236 EBOOT.elf.
@@ -140,6 +140,7 @@ class Router:
         self.session_uuid = str(uuid.uuid4())
         self.private_key = MLB15_DEFAULT_FLS_KEY
         self.catalog_items = load_catalog_items(rosters.source_dir if rosters else None)
+        self.item_metadata_xml = load_item_metadata_xml(rosters.source_dir if rosters else None)
         self.roster_players = rosters.load_players() if rosters else []
 
     def base_url(self):
@@ -326,6 +327,7 @@ class Router:
             files,
             catalog_items=self.catalog_items,
             roster_players=self.roster_players,
+            item_metadata_xml=self.item_metadata_xml,
         )
         if dd_inner is not None:
             return envelope(dd_inner), True
