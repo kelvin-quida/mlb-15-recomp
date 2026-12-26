@@ -757,16 +757,10 @@ static void normalize_dump_root(char* path, size_t cap)
     (void)cap;
 }
 
-static void read_dkey_sidecar(const char* iso_path, char* out_dkey, size_t out_cap)
+static bool read_dkey_from_path(const char* path, char* out_dkey, size_t out_cap)
 {
-    char sidecar[MAX_PATH] = {};
-    snprintf(sidecar, sizeof(sidecar), "%s", iso_path);
-    char* dot = strrchr(sidecar, '.');
-    if (dot) snprintf(dot, sizeof(sidecar) - (size_t)(dot - sidecar), ".dkey");
-    else     strncat(sidecar, ".dkey", sizeof(sidecar) - strlen(sidecar) - 1);
-
-    FILE* f = fopen(sidecar, "rb");
-    if (!f) return;
+    FILE* f = fopen(path, "rb");
+    if (!f) return false;
     char buf[128] = {};
     size_t n = fread(buf, 1, sizeof(buf) - 1, f);
     fclose(f);
@@ -777,6 +771,73 @@ static void read_dkey_sidecar(const char* iso_path, char* out_dkey, size_t out_c
             out_dkey[j++] = c;
     }
     out_dkey[j] = '\0';
+    return j == 32;
+}
+
+static void read_dkey_sidecar(const char* iso_path, char* out_dkey, size_t out_cap)
+{
+    char sidecar[MAX_PATH] = {};
+    snprintf(sidecar, sizeof(sidecar), "%s", iso_path);
+    char* dot = strrchr(sidecar, '.');
+    if (dot) snprintf(dot, sizeof(sidecar) - (size_t)(dot - sidecar), ".dkey");
+    else     strncat(sidecar, ".dkey", sizeof(sidecar) - strlen(sidecar) - 1);
+    if (read_dkey_from_path(sidecar, out_dkey, out_cap)) return;
+
+    const char* slash = strrchr(iso_path, '\\');
+    const char* slash2 = strrchr(iso_path, '/');
+    if (slash2 && (!slash || slash2 > slash)) slash = slash2;
+    const char* fname = slash ? (slash + 1) : iso_path;
+    char dkey_name[MAX_PATH] = {};
+    snprintf(dkey_name, sizeof(dkey_name), "%s", fname);
+    char* fdot = strrchr(dkey_name, '.');
+    if (fdot) snprintf(fdot, sizeof(dkey_name) - (size_t)(fdot - dkey_name), ".dkey");
+    else      strncat(dkey_name, ".dkey", sizeof(dkey_name) - strlen(dkey_name) - 1);
+
+    DWORD drives = GetLogicalDrives();
+    for (int i = 0; i < 26; i++) {
+        if (drives & (1u << i)) {
+            char root[4] = {(char)('A' + i), ':', '\\', '\0'};
+            UINT dt = GetDriveTypeA(root);
+            if (dt == DRIVE_FIXED || dt == DRIVE_REMOVABLE) {
+                char probe[MAX_PATH] = {};
+                snprintf(probe, sizeof(probe), "%s%s", root, dkey_name);
+                if (read_dkey_from_path(probe, out_dkey, out_cap)) return;
+            }
+        }
+    }
+}
+
+static bool is_dump_encrypted_win32(const char* dump_root)
+{
+    if (!dump_root || !*dump_root) return false;
+    char hdr[MAX_PATH] = {};
+    snprintf(hdr, sizeof(hdr), "%s\\PS3_GAME\\USRDIR\\MLBPS3_SYS.WAD.HDR", dump_root);
+    if (file_exists_win32(hdr)) {
+        FILE* f = fopen(hdr, "rb");
+        if (!f) return true;
+        _fseeki64(f, 0, SEEK_END);
+        __int64 sz = _ftelli64(f);
+        _fseeki64(f, 0, SEEK_SET);
+        unsigned char buf[24] = {};
+        size_t n = fread(buf, 1, sizeof(buf), f);
+        fclose(f);
+        if (sz < 0x18 || n < 0x18) return true;
+        uint64_t cnt = 0;
+        for (int i = 0; i < 8; i++) cnt |= ((uint64_t)buf[0x10 + i]) << (8 * i);
+        if (cnt == 0 || cnt > (uint64_t)(sz - 0x18) / 16ULL) return true;
+    }
+    char eboot[MAX_PATH] = {};
+    snprintf(eboot, sizeof(eboot), "%s\\PS3_GAME\\USRDIR\\EBOOT.BIN", dump_root);
+    if (file_exists_win32(eboot)) {
+        FILE* f = fopen(eboot, "rb");
+        if (f) {
+            unsigned char sig[4] = {};
+            size_t n = fread(sig, 1, 4, f);
+            fclose(f);
+            if (n == 4 && !(sig[0] == 'S' && sig[1] == 'C' && sig[2] == 'E')) return true;
+        }
+    }
+    return false;
 }
 
 static char g_dump_sfo_path[MAX_PATH] = "vfs/PS3_GAME/PARAM.SFO";
@@ -852,29 +913,59 @@ static void resolve_game_files_win32(const char*& eboot_arg, bool has_cli_eboot,
     if (has_vfs_env) {
         snprintf(dump_dir, sizeof(dump_dir), "%s", env_vfs);
         normalize_dump_root(dump_dir, sizeof(dump_dir));
+        if (is_dump_encrypted_win32(dump_dir)) {
+            fprintf(stderr, "ERROR: PS3_VFS_ROOT points to a disc-encrypted folder (%s). Select the .iso instead or decrypt the dump.\n", dump_dir);
+            if (!headless_launcher) {
+                MessageBoxA(NULL,
+                            "The selected game folder contains disc-encrypted files and cannot boot.\n"
+                            "Please select your MLB 15 PS3 ISO (.iso) instead, or extract a decrypted dump.",
+                            "MLB 15 Recomp - Encrypted Game Folder",
+                            MB_OK | MB_ICONERROR);
+            }
+            exit(3);
+        }
     } else if (has_iso_env) {
         snprintf(iso_buf, sizeof(iso_buf), "%s", env_iso);
     } else if (headless_launcher) {
         fprintf(stderr, "ERROR: No valid game ISO or extracted PS3_GAME folder was provided.\n");
         exit(3);
     } else {
+        const bool had_missing_iso = (iso_buf[0] != '\0' && !file_exists_win32(iso_buf));
+        if (had_missing_iso) {
+            fprintf(stderr, "[launcher] Configured ISO no longer exists: %s\n", iso_buf);
+            iso_buf[0] = '\0';
+            dkey_buf[0] = '\0';
+        }
         if (file_exists_win32(iso_buf)) {
             _putenv_s("PS3_ISO_PATH", iso_buf);
             if (!getenv("PS3_ISO_DKEY")) {
-                if (strlen(dkey_buf) != 32) read_dkey_sidecar(iso_buf, dkey_buf, sizeof(dkey_buf));
+                if (strlen(dkey_buf) != 32) {
+                    read_dkey_sidecar(iso_buf, dkey_buf, sizeof(dkey_buf));
+                    if (strlen(dkey_buf) == 32) dirty = true;
+                }
                 if (strlen(dkey_buf) == 32) _putenv_s("PS3_ISO_DKEY", dkey_buf);
             }
-        } else if (dir_exists_win32(dump_dir)) {
+        } else if (!had_missing_iso && dir_exists_win32(dump_dir) && !is_dump_encrypted_win32(dump_dir)) {
             normalize_dump_root(dump_dir, sizeof(dump_dir));
             _putenv_s("PS3_VFS_ROOT", dump_dir);
-        } else if (dir_exists_win32("vfs\\PS3_GAME\\USRDIR") && file_exists_win32("vfs\\PS3_GAME\\USRDIR\\EBOOT.ELF")) {
+        } else if (dir_exists_win32("vfs\\PS3_GAME\\USRDIR") && file_exists_win32("vfs\\PS3_GAME\\USRDIR\\EBOOT.ELF") && !is_dump_encrypted_win32("vfs")) {
             snprintf(dump_dir, sizeof(dump_dir), "vfs");
         } else {
+            if (!had_missing_iso && dir_exists_win32(dump_dir) && is_dump_encrypted_win32(dump_dir)) {
+                fprintf(stderr, "[launcher] Ignoring encrypted dump_dir: %s\n", dump_dir);
+                dump_dir[0] = '\0';
+            }
+            const char* prompt = had_missing_iso
+                ? "The configured PS3 ISO was moved or not found.\n\n"
+                  "Choose your MLB 15: The Show (BCUS00236) game source:\n\n"
+                  "  YES = Select PS3 ISO image (.iso)\n"
+                  "  NO  = Select decrypted PS3_GAME dump folder"
+                : "Choose your MLB 15: The Show (BCUS00236) game source:\n\n"
+                  "  YES = Select PS3 ISO image (.iso)\n"
+                  "  NO  = Select decrypted PS3_GAME dump folder";
             int choice = MessageBoxA(
                 NULL,
-                "Choose your MLB 15: The Show (BCUS00236) game source:\n\n"
-                "  YES = Select PS3 ISO image (.iso)\n"
-                "  NO  = Select extracted PS3_GAME dump folder",
+                prompt,
                 "MLB 15 Recomp - Game Setup",
                 MB_YESNOCANCEL | MB_ICONQUESTION);
             if (choice == IDYES) {
@@ -882,6 +973,7 @@ static void resolve_game_files_win32(const char*& eboot_arg, bool has_cli_eboot,
                 if (pick_file_dialog("Select MLB 15: The Show (USA) PS3 ISO",
                                      "PS3 ISO Images (*.iso)\0*.iso\0All Files (*.*)\0*.*\0",
                                      iso_buf, sizeof(iso_buf))) {
+                    dump_dir[0] = '\0';
                     _putenv_s("PS3_ISO_PATH", iso_buf);
                     read_dkey_sidecar(iso_buf, dkey_buf, sizeof(dkey_buf));
                     if (strlen(dkey_buf) == 32) _putenv_s("PS3_ISO_DKEY", dkey_buf);
@@ -892,8 +984,19 @@ static void resolve_game_files_win32(const char*& eboot_arg, bool has_cli_eboot,
                 if (pick_folder_dialog("Select MLB 15: The Show (BCUS00236) Dump Folder (containing PS3_GAME)",
                                        dump_dir, sizeof(dump_dir))) {
                     normalize_dump_root(dump_dir, sizeof(dump_dir));
-                    if (dir_exists_win32(dump_dir)) _putenv_s("PS3_VFS_ROOT", dump_dir);
-                    dirty = true;
+                    if (is_dump_encrypted_win32(dump_dir)) {
+                        MessageBoxA(NULL,
+                                    "That folder contains disc-encrypted files and cannot be used.\n"
+                                    "Please select the PS3 ISO (.iso) instead or re-extract a decrypted dump.",
+                                    "MLB 15 Recomp - Encrypted Folder",
+                                    MB_OK | MB_ICONERROR);
+                        dump_dir[0] = '\0';
+                    } else if (dir_exists_win32(dump_dir)) {
+                        iso_buf[0] = '\0';
+                        dkey_buf[0] = '\0';
+                        _putenv_s("PS3_VFS_ROOT", dump_dir);
+                        dirty = true;
+                    }
                 }
             }
         }
@@ -927,6 +1030,8 @@ static void resolve_game_files_win32(const char*& eboot_arg, bool has_cli_eboot,
         } else if (file_exists_win32(probe_root)) {
             snprintf(s_eboot_buf, sizeof(s_eboot_buf), "%s", probe_root);
             eboot_arg = s_eboot_buf;
+        } else if (file_exists_win32("gamedata\\decrypted\\EBOOT.elf")) {
+            eboot_arg = "gamedata\\decrypted\\EBOOT.elf";
         } else if (file_exists_win32("input\\EBOOT.ELF")) {
             eboot_arg = "input\\EBOOT.ELF";
         } else if (file_exists_win32(probe_iso)) {
@@ -987,6 +1092,35 @@ static int64_t host_file_size_win32(const char* path)
     if (!GetFileAttributesExA(path, GetFileExInfoStandard, &fad)) return -1;
     if (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) return -1;
     return (int64_t)(((uint64_t)fad.nFileSizeHigh << 32) | (uint64_t)fad.nFileSizeLow);
+}
+
+static bool read_magic4_host(const char* path, uint8_t out[4])
+{
+    if (!path || !*path) return false;
+    FILE* f = fopen(path, "rb");
+    if (!f) return false;
+    size_t n = fread(out, 1, 4, f);
+    fclose(f);
+    return n == 4;
+}
+
+static bool read_magic4_ps3_game(const char* dump_root, const char* rel, uint8_t out[4])
+{
+    if (ps3_iso_is_active()) {
+        char gpath[1024];
+        snprintf(gpath, sizeof(gpath), "/dev_bdvd/PS3_GAME/%s", rel);
+        int iso_fd = ps3_iso_open(gpath);
+        if (iso_fd <= 0) return false;
+        int64_t n = ps3_iso_pread(iso_fd, 0, out, 4);
+        ps3_iso_close(iso_fd);
+        return n == 4;
+    }
+    if (dump_root && dump_root[0]) {
+        char spath[1024];
+        snprintf(spath, sizeof(spath), "%s/PS3_GAME/%s", dump_root, rel);
+        return read_magic4_host(spath, out);
+    }
+    return false;
 }
 
 static int64_t src_file_size_ps3_game(const char* dump_root, const char* rel)
@@ -1158,9 +1292,23 @@ static void prepare_mlb15_gamedata_and_sfo(void)
         snprintf(dst_path, sizeof(dst_path), "%s/%s", gd_dir, item.rel);
         int64_t disk_sz = host_file_size_win32(dst_path);
         bool need_copy = item.exact_size ? (disk_sz != src_sz) : (disk_sz <= 0);
+        if (!need_copy && item.exact_size) {
+            uint8_t dst_magic[4] = {}, src_magic[4] = {};
+            if (read_magic4_host(dst_path, dst_magic) &&
+                read_magic4_ps3_game(dump_root, item.rel, src_magic) &&
+                memcmp(dst_magic, src_magic, 4) != 0) {
+                printf("[boot] replacing corrupted Game Data '%s'\n", item.rel);
+                need_copy = true;
+            }
+        }
         if (!need_copy) continue;
 
         if (copy_ps3_game_file(dump_root, item.rel, dst_path, src_sz)) {
+            if (item.exact_size) {
+                char dec_path[1024];
+                snprintf(dec_path, sizeof(dec_path), "%s.dec", dst_path);
+                DeleteFileA(dec_path);
+            }
             printf("[boot] staged Game Data '%s' (%lld bytes)\n",
                    item.rel, (long long)src_sz);
         } else {

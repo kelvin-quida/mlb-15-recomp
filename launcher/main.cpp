@@ -353,19 +353,88 @@ static int ClassifyElf(const std::wstring& path) {
     return 2;
 }
 
+static bool ReadDkeyFromFile(const std::wstring& path, std::wstring& outKey) {
+    char buf[128] = {};
+    DWORD n = 0;
+    if (!FileExists(path) || !ReadBytes(path, 0, buf, sizeof(buf) - 1, &n)) return false;
+    std::wstring key;
+    for (DWORD i = 0; i < n && key.size() < 32; i++)
+        if (isxdigit((unsigned char)buf[i])) key += (wchar_t)buf[i];
+    if (key.size() != 32) return false;
+    outKey = std::move(key);
+    return true;
+}
+
 static std::wstring ReadDkeySidecar(const std::wstring& iso) {
+    std::wstring base = BaseOf(iso);
+    size_t bdot = base.find_last_of(L'.');
+    if (bdot != std::wstring::npos) base.resize(bdot);
+    std::wstring dkeyName = base + L".dkey";
+
+    std::vector<std::wstring> cands;
     std::wstring side = iso;
     size_t dot = side.find_last_of(L'.');
     size_t slash = side.find_last_of(L"\\/");
     if (dot != std::wstring::npos && (slash == std::wstring::npos || dot > slash)) side.resize(dot);
-    side += L".dkey";
-    char buf[128] = {};
-    DWORD n = 0;
-    if (!FileExists(side) || !ReadBytes(side, 0, buf, sizeof(buf) - 1, &n)) return L"";
+    cands.push_back(side + L".dkey");
+    if (!g.runtimeDir.empty()) {
+        cands.push_back(Join(g.runtimeDir, dkeyName));
+        cands.push_back(Join(DirOf(g.runtimeDir), dkeyName));
+    }
+    cands.push_back(Join(PreparedDir(), dkeyName));
+    DWORD drives = GetLogicalDrives();
+    for (int i = 0; i < 26; i++) {
+        if (drives & (1u << i)) {
+            wchar_t root[4] = {(wchar_t)(L'A' + i), L':', L'\\', 0};
+            if (GetDriveTypeW(root) == DRIVE_FIXED || GetDriveTypeW(root) == DRIVE_REMOVABLE)
+                cands.push_back(std::wstring(root) + dkeyName);
+        }
+    }
+
     std::wstring key;
-    for (DWORD i = 0; i < n && key.size() < 32; i++)
-        if (isxdigit((unsigned char)buf[i])) key += (wchar_t)buf[i];
-    return key.size() == 32 ? key : L"";
+    for (auto& p : cands) {
+        if (ReadDkeyFromFile(p, key)) return key;
+    }
+    if (!g.runtimeDir.empty()) {
+        std::wstring cfgIni = Join(g.runtimeDir, L"mlb15_config.ini");
+        if (FileExists(cfgIni)) {
+            char raw[2048] = {};
+            DWORD rn = 0;
+            if (ReadBytes(cfgIni, 0, raw, sizeof(raw) - 1, &rn)) {
+                std::string s(raw, rn);
+                size_t pos = s.find("dkey=");
+                if (pos != std::string::npos) {
+                    std::wstring k;
+                    for (size_t i = pos + 5; i < s.size() && k.size() < 32 && s[i] != '\n' && s[i] != '\r'; i++)
+                        if (isxdigit((unsigned char)s[i])) k += (wchar_t)s[i];
+                    if (k.size() == 32) return k;
+                }
+            }
+        }
+    }
+    return L"";
+}
+
+static bool IsEncryptedDumpFolder(const std::wstring& usrdir) {
+    std::wstring hdr = Join(usrdir, L"MLBPS3_SYS.WAD.HDR");
+    if (FileExists(hdr)) {
+        ULONGLONG sz = FileSize(hdr);
+        unsigned char buf[24] = {};
+        DWORD n = 0;
+        if (sz < 0x18 || !ReadBytes(hdr, 0, buf, sizeof(buf), &n) || n < 0x18) return true;
+        ULONGLONG cnt = 0;
+        for (int i = 0; i < 8; i++) cnt |= ((ULONGLONG)buf[0x10 + i]) << (8 * i);
+        if (cnt == 0 || cnt > (sz - 0x18) / 16) return true;
+    }
+    std::wstring ebootBin = Join(usrdir, L"EBOOT.BIN");
+    if (FileExists(ebootBin)) {
+        unsigned char sig[4] = {};
+        DWORD n = 0;
+        if (ReadBytes(ebootBin, 0, sig, 4, &n) && n == 4) {
+            if (!(sig[0] == 'S' && sig[1] == 'C' && sig[2] == 'E')) return true;
+        }
+    }
+    return false;
 }
 
 static void Validate() {
@@ -437,10 +506,12 @@ static void Validate() {
             } else {
                 bool a = FileExists(Join(usr, L"SPECIALWAD.SDAT"));
                 bool b = FileExists(Join(usr, L"SPECIALWADHDR.SDAT"));
-                if (a && b)
-                    add(L_OK, L"Game data present (USRDIR\\SPECIALWAD).");
-                else
+                if (!a || !b)
                     add(L_FAIL, L"USRDIR is incomplete: SPECIALWAD.SDAT / SPECIALWADHDR.SDAT missing.");
+                else if (IsEncryptedDumpFolder(usr))
+                    add(L_FAIL, L"Folder files are disc-encrypted. Select your .iso instead (or re-extract decrypted).");
+                else
+                    add(L_OK, L"Game data present (USRDIR\\SPECIALWAD, decrypted).");
             }
         }
     } else {
@@ -461,6 +532,8 @@ static void Validate() {
         if (!g.runtimeDir.empty()) {
             cands.push_back(Join(g.runtimeDir, L"input\\EBOOT.ELF"));
             cands.push_back(Join(DirOf(g.runtimeDir), L"input\\EBOOT.ELF"));
+            cands.push_back(Join(g.runtimeDir, L"gamedata\\decrypted\\EBOOT.elf"));
+            cands.push_back(Join(DirOf(g.runtimeDir), L"gamedata\\decrypted\\EBOOT.elf"));
         }
     }
     for (auto& c : cands)

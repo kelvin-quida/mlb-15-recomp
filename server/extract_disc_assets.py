@@ -12,6 +12,8 @@ Examples:
 
 import argparse
 import hashlib
+import os
+import string
 import struct
 import sys
 import zipfile
@@ -276,24 +278,59 @@ class PS3IsoReader:
 
 
 def _find_dkey_for_iso(iso_path):
-    cand = Path(iso_path).with_suffix(".dkey")
+    iso_p = Path(iso_path)
+    cand = iso_p.with_suffix(".dkey")
     if cand.is_file():
         return cand.read_text(encoding="utf-8", errors="ignore").strip()
+    dkey_name = iso_p.with_suffix(".dkey").name
+    for letter in string.ascii_uppercase:
+        root_cand = Path(f"{letter}:\\{dkey_name}")
+        if root_cand.is_file():
+            return root_cand.read_text(encoding="utf-8", errors="ignore").strip()
     return None
 
 
-def _read_config_iso_path(config_path=None):
+def _read_config_sources(config_path=None):
     candidates = (Path(config_path),) if config_path else CONFIG_INI_CANDIDATES
     for p in candidates:
         if not p.is_file():
             continue
+        iso_path = None
+        dkey = None
+        dump_dir = None
         for line in p.read_text(encoding="utf-8", errors="ignore").splitlines():
             line = line.strip()
-            if line.lower().startswith("iso_path="):
+            low = line.lower()
+            if low.startswith("iso_path="):
                 val = line.split("=", 1)[1].strip()
                 if val and Path(val).is_file():
-                    return Path(val)
-    return None
+                    iso_path = Path(val)
+            elif low.startswith("dkey="):
+                val = line.split("=", 1)[1].strip()
+                if len(val) == 32:
+                    dkey = val
+            elif low.startswith("dump_dir="):
+                val = line.split("=", 1)[1].strip()
+                if val and Path(val).is_dir():
+                    dump_dir = Path(val)
+        if iso_path is not None or dump_dir is not None:
+            return iso_path, dkey, dump_dir
+
+    appdata = os.environ.get("APPDATA")
+    if appdata:
+        launcher_ini = Path(appdata) / "MLB15Launcher" / "launcher.ini"
+        if launcher_ini.is_file():
+            for line in launcher_ini.read_text(encoding="utf-8", errors="ignore").splitlines():
+                line = line.strip()
+                if line.lower().startswith("source="):
+                    val = line.split("=", 1)[1].strip()
+                    if val:
+                        src = Path(val)
+                        if src.is_file():
+                            return src, None, None
+                        if src.is_dir():
+                            return None, None, src
+    return None, None, None
 
 
 def _discover_local_dump():
@@ -329,7 +366,15 @@ def build_live_roster_zip(players_bin, rosters_bin, stats_bin, out_zip_path):
 
 def _extract_from_iso(iso_path, dkey_hex, out_dir):
     with PS3IsoReader(iso_path, dkey_hex) as iso:
-        hdr_bytes = iso.read_file("/PS3_GAME/USRDIR/MLBPS3_GD_WAD.HDR")
+        hdr_bytes = None
+        for hdr_cand in ("/PS3_GAME/USRDIR/MLBPS3_GD.WAD.HDR", "/PS3_GAME/USRDIR/MLBPS3_GD_WAD.HDR"):
+            try:
+                hdr_bytes = iso.read_file(hdr_cand)
+                break
+            except FileNotFoundError:
+                continue
+        if hdr_bytes is None:
+            raise FileNotFoundError("Could not find MLBPS3_GD.WAD.HDR in ISO")
         table = _parse_wad_header(hdr_bytes)
         wad_extents = iso.find_extents("/PS3_GAME/USRDIR/MLBPS3_GD.WAD")
 
@@ -406,10 +451,20 @@ def main(argv=None):
         _extract_from_dump(args.dump, args.out)
         return 0
 
-    iso_path = Path(args.iso) if args.iso else _read_config_iso_path()
+    if args.iso:
+        iso_path = Path(args.iso)
+        if iso_path.is_file():
+            dkey = args.dkey or _find_dkey_for_iso(iso_path)
+            _extract_from_iso(iso_path, dkey, args.out)
+            return 0
+
+    iso_path, cfg_dkey, dump_dir = _read_config_sources()
     if iso_path is not None and iso_path.is_file():
-        dkey = args.dkey or _find_dkey_for_iso(iso_path)
+        dkey = args.dkey or cfg_dkey or _find_dkey_for_iso(iso_path)
         _extract_from_iso(iso_path, dkey, args.out)
+        return 0
+    if dump_dir is not None and dump_dir.is_dir():
+        _extract_from_dump(dump_dir, args.out)
         return 0
 
     if not args.iso:
