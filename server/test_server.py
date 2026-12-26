@@ -2589,6 +2589,61 @@ class DiamondDynastyAuditFixTests(unittest.TestCase):
             sum_leg = parse_xml(router.dispatch("arena_game.summary", {"id": "999001"}, {})[0]).find("./response/arena_game_summary")
             self.assertEqual(sum_leg.attrib["winning_team"], "Red Sox")
 
+    def test_achievements_categories_and_stub_claiming(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            prof = LocalProfile.from_name(tmp, "ach_claim", online_id="PS3Player", stubs=1000)
+            router = Router(prof, RosterStore(), 10215)
+
+            # Fresh profile: 3 categories, 16 achievements mapped 1-to-1 to FRONTEND.TX3 textures, 0 claimed
+            fresh = parse_xml(router.dispatch("arena_achievements.view", {}, {})[0]).find("./response/arena_achievements")
+            self.assertEqual(fresh.attrib["count"], "16")
+            self.assertEqual(fresh.attrib["categories"], "3")
+            cats = fresh.findall("./achievement_catagory")
+            self.assertEqual(
+                [c.attrib["name"] for c in cats],
+                ["Season & Division", "Batting", "Pitching"],
+            )
+            self.assertEqual(len(cats[0].findall("./achievement")), 8)
+            all_ach = fresh.findall("./achievement_catagory/achievement")
+            self.assertEqual(len(all_ach), 16)
+            expected_logos = {
+                "achievement_st", "achievement_ss", "achievement_ds", "achievement_cs", "achievement_ws",
+                "achievement_win", "achievement_divisionpennant", "achievement_champions",
+                "achievement_battingtitle", "achievement_hrtitle", "achievement_rbititle",
+                "achievement_stolenbasetitle", "achievement_hankaaronaward", "achievement_triplecrown",
+                "achievement_strikeoutking", "achievement_deliveryman",
+            }
+            self.assertEqual({a.attrib["logo"] for a in all_ach}, expected_logos)
+            self.assertTrue(all(a.attrib["claimed"] == "false" for a in all_ach))
+            self.assertEqual(prof.stubs, 1000)
+
+            # Complete 5 milestones: 5 games (+100 +200), 1 win (+250), 5 HR (+300), 25 K (+400) = +1250
+            prof.data["games"] = [{"id": i + 1, "won": i == 0} for i in range(5)]
+            prof.data["wins"] = 1
+            prof.data["team_stats"] = {"b_hr": 5, "p_k": 25}
+            prof.save()
+
+            stubs_before = prof.stubs
+            res = parse_xml(router.dispatch("arena_achievements.view", {}, {})[0]).find("./response/arena_achievements")
+            self.assertEqual(prof.stubs, stubs_before + 1250)
+
+            by_name = {a.attrib["name"]: a.attrib for a in res.findall("./achievement_catagory/achievement")}
+            for title in ("Spring Training", "Regular Season", "First Victory", "Home Run Title", "Strikeout King"):
+                self.assertEqual(by_name[title]["completed"], "true")
+                self.assertEqual(by_name[title]["claimed"], "true")
+                self.assertIn("Claimed", by_name[title]["details2"])
+
+            budget_el = parse_xml(router.dispatch("arena_team.view_budget", {}, {})[0]).find("./response/arena_team")
+            self.assertEqual(int(budget_el.attrib["stubs"]), stubs_before + 1250)
+            self.assertEqual(int(budget_el.attrib["budget"]), stubs_before + 1250)
+
+            # Second dispatch and reload from disk must NOT double-credit Stubs
+            router.dispatch("arena_achievements.view", {}, {})
+            self.assertEqual(prof.stubs, stubs_before + 1250)
+            reloaded = LocalProfile.from_name(tmp, "ach_claim")
+            self.assertEqual(reloaded.stubs, stubs_before + 1250)
+            self.assertEqual(len(reloaded.data["achievements_claimed"]), 5)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -897,6 +897,7 @@ def _new_profile_data(online_id="PS3Player", stubs=DEFAULT_STUBS, tickets=DEFAUL
         "cloud_saves": [],
         "tutorial_screens": [],
         "collections_claimed": [],
+        "achievements_claimed": [],
         "packs_opened": 0,
         "dd_player": None,
         "equipped_items": {"1": 0, "2": 0, "3": 0, "4": 0, "5": 0},
@@ -1064,6 +1065,7 @@ class LocalProfile:
             changed = True
         for k, default in (
             ("collections_claimed", []),
+            ("achievements_claimed", []),
             ("packs_opened", 0),
             ("dd_player", None),
             ("equipped_items", {"1": 0, "2": 0, "3": 0, "4": 0, "5": 0}),
@@ -4385,40 +4387,97 @@ def standings_xml(profile, params=None, roster_players=None):
 # Achievements & Patches
 # ---------------------------------------------------------------------------
 
-def achievements_xml(profile):
+def _evaluate_achievements(profile):
+    """Build 16 Diamond Dynasty achievements mapped 1-to-1 to the 16 FRONTEND.TX3 badge textures."""
     wins = int(profile.data.get("wins", 0))
     games = len(profile.data.get("games", []))
-    packs = int(profile.data.get("packs_opened", 0))
-    cards = len(profile.data.get("inventory", {}))
-    claims = len(profile.data.get("collections_claimed", []))
-    defs = (
-        ("First Pitch", "Play 1 Diamond Dynasty game", min(games, 1), 1, 100),
-        ("First Victory", "Win 1 Diamond Dynasty game", min(wins, 1), 1, 250),
-        ("Pack Collector", "Open 1 Card Pack", min(packs, 1), 1, 150),
-        ("Card Hoarder", "Own 30 MLB Player Cards", min(cards, 30), 30, 300),
-        ("Diamond Hunter", "Own 60 MLB Player Cards", min(cards, 60), 60, 750),
-        ("Collection King", "Claim 1 Team Collection reward", min(claims, 1), 1, 500),
+    rating = int(profile.data.get("rating", 1500))
+    ts = profile.data.get("team_stats", {}) or {}
+    b_hits = int(ts.get("b_hits", 0))
+    b_runs = int(ts.get("b_runs", 0))
+    b_hr = int(ts.get("b_hr", 0))
+    b_sb = int(ts.get("b_sb", 0))
+    p_k = int(ts.get("p_k", 0))
+    p_ip = int(ts.get("p_innings_pitched", 0))
+
+    return (
+        ("Season & Division", (
+            ("spring_training", "Spring Training", "Play 1 Diamond Dynasty game", min(games, 1), 1, 100, "achievement_st"),
+            ("regular_season", "Regular Season", "Play 5 Diamond Dynasty games", min(games, 5), 5, 200, "achievement_ss"),
+            ("first_victory", "First Victory", "Win 1 Diamond Dynasty game", min(wins, 1), 1, 250, "achievement_win"),
+            ("division_pennant", "Division Pennant", "Win 10 Diamond Dynasty games", min(wins, 10), 10, 500, "achievement_divisionpennant"),
+            ("champions", "Champions", "Win 25 Diamond Dynasty games", min(wins, 25), 25, 1000, "achievement_champions"),
+            ("division_series", "Division Series", "Reach a 1550 Diamond Dynasty rating", min(max(rating, 0), 1550), 1550, 350, "achievement_ds"),
+            ("championship_series", "Championship Series", "Reach a 1650 Diamond Dynasty rating", min(max(rating, 0), 1650), 1650, 600, "achievement_cs"),
+            ("world_series", "World Series", "Reach an 1800 Diamond Dynasty rating", min(max(rating, 0), 1800), 1800, 1200, "achievement_ws"),
+        )),
+        ("Batting", (
+            ("batting_title", "Batting Title", "Record 25 team hits", min(b_hits, 25), 25, 250, "achievement_battingtitle"),
+            ("hr_title", "Home Run Title", "Hit 5 team home runs", min(b_hr, 5), 5, 300, "achievement_hrtitle"),
+            ("rbi_title", "RBI Title", "Score 20 team runs", min(b_runs, 20), 20, 250, "achievement_rbititle"),
+            ("stolen_base_title", "Stolen Base Title", "Steal 5 bases", min(b_sb, 5), 5, 250, "achievement_stolenbasetitle"),
+            ("hank_aaron", "Hank Aaron Award", "Hit 15 team home runs", min(b_hr, 15), 15, 600, "achievement_hankaaronaward"),
+            ("triple_crown", "Triple Crown", "Record 50 team hits", min(b_hits, 50), 50, 750, "achievement_triplecrown"),
+        )),
+        ("Pitching", (
+            ("strikeout_king", "Strikeout King", "Record 25 team strikeouts", min(p_k, 25), 25, 400, "achievement_strikeoutking"),
+            ("delivery_man", "Delivery Man", "Pitch 27 team innings", min(p_ip, 27), 27, 400, "achievement_deliveryman"),
+        )),
     )
-    rows = "".join(
-        elem("achievement", {
-            "id": i + 1,
-            "name": name,
-            "description": desc,
-            "desc": desc,
-            "details1": f"Progress: {prog} / {goal}",
-            "details2": "Completed" if prog >= goal else "In Progress",
-            "details3": "Diamond Dynasty",
-            "progress": prog,
-            "goal": goal,
-            "completed": "true" if prog >= goal else "false",
-            "reward": reward,
-            "reward_type": "STUBS",
-            "reward_value": reward,
-        })
-        for i, (name, desc, prog, goal, reward) in enumerate(defs)
-    )
-    cat = elem("achievement_catagory", {"name": "Diamond Dynasty", "count": len(defs)}, rows)
-    return elem("arena_achievements", {"count": len(defs)}, cat)
+
+
+def _claim_completed_achievements(profile, categories):
+    """Automatically credit Stubs for newly completed achievements (idempotent)."""
+    claimed = profile.data.setdefault("achievements_claimed", [])
+    claimed_set = set(claimed)
+    newly_claimed = []
+    for _cat_name, items in categories:
+        for key, _name, _desc, prog, goal, reward, _logo in items:
+            if prog >= goal and key not in claimed_set:
+                profile.data.setdefault("wallet", {"stubs": DEFAULT_STUBS, "tickets": DEFAULT_TICKETS})
+                profile.data["wallet"]["stubs"] = int(profile.data["wallet"].get("stubs", 0)) + int(reward)
+                claimed.append(key)
+                claimed_set.add(key)
+                newly_claimed.append((key, int(reward)))
+    if newly_claimed:
+        profile.save()
+    return newly_claimed
+
+
+def achievements_xml(profile):
+    categories = _evaluate_achievements(profile)
+    _claim_completed_achievements(profile, categories)
+    claimed_set = set(profile.data.get("achievements_claimed", []))
+
+    cat_nodes = []
+    ach_id = 1
+    total_count = 0
+    for cat_name, items in categories:
+        rows = []
+        for key, name, desc, prog, goal, reward, logo_tex in items:
+            completed = prog >= goal
+            is_claimed = key in claimed_set
+            rows.append(elem("achievement", {
+                "id": ach_id,
+                "name": name,
+                "description": desc,
+                "desc": desc,
+                "details1": f"Progress: {prog} / {goal}",
+                "details2": f"Claimed (+{reward} Stubs)" if is_claimed else "In Progress",
+                "details3": cat_name,
+                "progress": prog,
+                "goal": goal,
+                "completed": "true" if completed else "false",
+                "claimed": "true" if is_claimed else "false",
+                "logo": logo_tex,
+                "reward": reward,
+                "reward_type": "STUBS",
+                "reward_value": reward,
+            }))
+            ach_id += 1
+            total_count += 1
+        cat_nodes.append(elem("achievement_catagory", {"name": cat_name, "count": len(items)}, "".join(rows)))
+    return elem("arena_achievements", {"count": total_count, "categories": len(categories)}, "".join(cat_nodes))
 
 
 def patches_xml(profile):
