@@ -13,8 +13,10 @@ import json
 import os
 import random
 import re
+import struct
 import uuid
 import xml.etree.ElementTree as ET
+import zlib
 from pathlib import Path
 
 from xml_proto import bounded_int, elem, xml_text
@@ -23,6 +25,113 @@ PROFILE_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
 TEAM_ID = 10001
 DEFAULT_STUBS = 5000
 DEFAULT_TICKETS = 100
+
+# Maps arena_team.upload_creation "creation_type" strings (from EBOOT 0x0107F2A0)
+# to the 9 logo slots served at /arena_teams_data/<team_id>/logo<slot>.bin.
+CREATION_TYPE_TO_SLOT = {
+    "MAIN LOGO": "0",
+    "TEAM MAIN LOGO": "0",
+    "JERSEY HOME": "1",
+    "HOME JERSEY LOGO": "1",
+    "HAT HOME": "2",
+    "HOME CAP LOGO": "2",
+    "HELMET HOME": "3",
+    "HOME HELMET LOGO": "3",
+    "JACKET HOME": "4",
+    "HOME JACKET LOGO": "4",
+    "JERSEY AWAY": "5",
+    "AWAY JERSEY LOGO": "5",
+    "HAT AWAY": "6",
+    "AWAY CAP LOGO": "6",
+    "HELMET AWAY": "7",
+    "AWAY HELMET LOGO": "7",
+    "JACKET AWAY": "8",
+    "AWAY JACKET LOGO": "8",
+}
+
+_DEFAULT_LOGO_GROUP = bytes.fromhex("ffff00000000010001000000000000000000008080ff0000")
+_EMPTY_LOGO_LAYER = bytes.fromhex("ffff000000000100010000000000000000000000ffff0000")
+_DEFAULT_LOGO_SLOTS = frozenset({"0", "1", "2", "5", "6"})
+
+
+def _clamp_u8(value, default=0):
+    try:
+        num = int(value)
+    except (TypeError, ValueError):
+        num = int(default)
+    return max(0, min(255, num))
+
+
+def _resolve_logo_slot(params, fname=None, default="0"):
+    if fname is not None:
+        m = re.search(r"(\d+)", str(fname))
+        if m:
+            return m.group(1)
+    ct = str((params or {}).get("creation_type", "") or "").strip().upper()
+    if ct in CREATION_TYPE_TO_SLOT:
+        return CREATION_TYPE_TO_SLOT[ct]
+    if ct.isdigit() and 0 <= int(ct) <= 8:
+        return str(int(ct))
+    return str(bounded_int((params or {}).get("logo_id", (params or {}).get("slot", default)), int(default), 0, 8))
+
+
+def _decode_b64_param(raw_val):
+    if not raw_val:
+        return None
+    cleaned = re.sub(r"[\r\n\t]+", "", str(raw_val)).replace(" ", "+")
+    if not cleaned:
+        return None
+    pad = (-len(cleaned)) % 4
+    if pad:
+        cleaned += "=" * pad
+    try:
+        decoded = base64.b64decode(cleaned, validate=True)
+    except Exception:
+        return None
+    return decoded if decoded else None
+
+
+def build_default_logo_bin(team):
+    """Build a valid zlib-compressed 36,084-byte (0x8CF4) starter DD LogoData blob.
+
+    The Logo Editor canvas is 2000x2000 world units, scale is signed int16 * (1/256),
+    and base shape diameter is ~22 world units (0x007E7024), so 0x4800 (~72.0) spans
+    ~79% of the canvas (~405x405 px on 512x512 textures).
+    """
+    t = team or {}
+    p_h = _clamp_u8(t.get("primary_hue", 149), 149)
+    p_s = _clamp_u8(t.get("primary_saturation", 204), 204)
+    p_v = _clamp_u8(t.get("primary_brightness", 166), 166)
+    s_h = _clamp_u8(t.get("secondary_hue", 0), 0)
+    s_s = _clamp_u8(t.get("secondary_saturation", 0), 0)
+    s_v = _clamp_u8(t.get("secondary_brightness", 242), 242)
+    t_h = _clamp_u8(t.get("tertiary_hue", 25), 25)
+    t_s = _clamp_u8(t.get("tertiary_saturation", 230), 230)
+    t_v = _clamp_u8(t.get("tertiary_brightness", 217), 217)
+
+    layer_outer = struct.pack(
+        ">HhhHHhhhhBBBBBB",
+        0, 0, 0, 0x4800, 0x4800, 0, 0, 0, 0,
+        p_h, p_s, p_v, 0xFF, 0, 0,
+    )
+    layer_middle = struct.pack(
+        ">HhhHHhhhhBBBBBB",
+        0, 0, 0, 0x3800, 0x3800, 0, 0, 0, 0,
+        s_h, s_s, s_v, 0xFF, 0, 0,
+    )
+    layer_inner = struct.pack(
+        ">HhhHHhhhhBBBBBB",
+        0, 0, 0, 0x2600, 0x2600, 0, 0, 0, 0,
+        t_h, t_s, t_v, 0xFF, 0, 0,
+    )
+    header = (
+        struct.pack(">IIIIIII", 0x54, 0x18, 0x3E8, 0x1F4, 0x0F, 0x2C0, 0xFFFFFFFF)
+        + struct.pack(">II", 3, 0)
+        + _DEFAULT_LOGO_GROUP
+        + (b"\x00" * 24)
+    )
+    raw = header + layer_outer + layer_middle + layer_inner + (_EMPTY_LOGO_LAYER * 997) + (_DEFAULT_LOGO_GROUP * 500)
+    return zlib.compress(raw)
 
 GROUP_SIZES = {
     "lineup": 9,
@@ -1090,34 +1199,53 @@ class LocalProfile:
             for fname, info in files.items():
                 data = info.get("data", b"")
                 if data:
-                    m = re.search(r"(\d+)", str(fname))
-                    if m:
-                        slot = m.group(1)
-                    else:
-                        slot = str(bounded_int(params.get("logo_id", params.get("slot", 1)), 1))
+                    slot = _resolve_logo_slot(params, fname=fname, default="1")
                     team["logo_version"] = int(team.get("logo_version", 1)) + 1
                     self.data.setdefault("logos", {})[slot] = {
                         "version": team["logo_version"],
                         "b64": base64.b64encode(data).decode("ascii"),
+                        "md5": hashlib.md5(data).hexdigest(),
                         "sha256": hashlib.sha256(data).hexdigest(),
                         "bytes": len(data),
                     }
+        elif params.get("data"):
+            data = _decode_b64_param(params.get("data"))
+            if data:
+                slot = _resolve_logo_slot(params, fname=None, default="0")
+                team["logo_version"] = int(team.get("logo_version", 1)) + 1
+                self.data.setdefault("logos", {})[slot] = {
+                    "version": team["logo_version"],
+                    "b64": base64.b64encode(data).decode("ascii"),
+                    "md5": hashlib.md5(data).hexdigest(),
+                    "sha256": hashlib.sha256(data).hexdigest(),
+                    "bytes": len(data),
+                }
         if mark_created:
             team["created"] = True
         self.save()
         return team
 
     def get_logo_bytes(self, slot):
-        entry = self.data.get("logos", {}).get(str(slot))
-        if not entry:
-            return None
-        b64 = entry.get("b64")
-        if not b64:
-            return None
-        try:
-            return base64.b64decode(b64)
-        except Exception:
-            return None
+        slot_str = str(slot)
+        logos = self.data.get("logos", {})
+        entry = logos.get(slot_str)
+        if entry:
+            b64 = entry.get("b64")
+            if b64:
+                try:
+                    return base64.b64decode(b64)
+                except Exception:
+                    return None
+        if self.has_team() and slot_str in _DEFAULT_LOGO_SLOTS:
+            if slot_str != "0":
+                main_entry = logos.get("0")
+                if main_entry and main_entry.get("b64"):
+                    try:
+                        return base64.b64decode(main_entry["b64"])
+                    except Exception:
+                        pass
+            return build_default_logo_bin(self.data.get("team", {}))
+        return None
 
     def buy_dlc_item(self, item_ref):
         """Buy a pack from SHOP_PACKS using Stubs; return (purchase_id, error)."""

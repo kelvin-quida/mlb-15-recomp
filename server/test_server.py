@@ -1,5 +1,6 @@
 """Unit and loopback end-to-end tests for MLB 15 local server (BCUS00236)."""
 
+import base64
 import hashlib
 import io
 import json
@@ -14,6 +15,7 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 import zipfile
+import zlib
 from pathlib import Path
 
 SERVER_DIR = Path(__file__).resolve().parent
@@ -2105,6 +2107,160 @@ class DiamondDynastyAuditFixTests(unittest.TestCase):
             self.assertTrue(all(it.attrib["type_id"] == "4" for it in packs_only.findall("./item")))
             tp = parse_xml(router.dispatch("items.total_pages", {"per_page": "5"}, {})[0]).find("./response/items")
             self.assertEqual(int(tp.attrib["total_pages"]), (total_all + 4) // 5)
+
+    def test_dd_logo_default_form_upload_and_etag_caching(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            httpd, _state = create_server(
+                port=0,
+                fls_port=0,
+                profile_dir=tmp,
+                profile_name="logo_e2e",
+            )
+            port = httpd.server_address[1]
+            thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+            thread.start()
+            try:
+                base = f"http://127.0.0.1:{port}"
+
+                # Before team creation, logo0.bin returns 404
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(f"{base}/arena_teams_data/10001/logo0.bin", timeout=5)
+                self.assertEqual(ctx.exception.code, 404)
+                ctx.exception.close()
+
+                # Create team without uploading a logo
+                create_body = urllib.parse.urlencode({
+                    "name": "Shield FC",
+                    "location": "Rio",
+                    "abbreviation": "SFC",
+                    "primary_hue": "120",
+                    "primary_saturation": "200",
+                    "primary_brightness": "180",
+                    "secondary_hue": "30",
+                    "secondary_saturation": "210",
+                    "secondary_brightness": "240",
+                }).encode("utf-8")
+                req = urllib.request.Request(
+                    f"{base}/arena_teams/create.xml",
+                    data=create_body,
+                    headers={"Content-Type": "application/x-www-form-urlencoded"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+                    initial_logo_ver = int(parse_xml(resp.read()).find("./response/arena_team").attrib["logo_version"])
+
+                # Default starter logo0.bin is served with unquoted 32-char hex MD5 ETag
+                with urllib.request.urlopen(f"{base}/arena_teams_data/10001/logo0.bin", timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertEqual(resp.headers.get("Content-Type"), "application/octet-stream")
+                    default_bytes = resp.read()
+                    default_etag = resp.headers.get("ETag")
+                expected_etag = hashlib.md5(default_bytes).hexdigest()
+                self.assertEqual(default_etag, expected_etag)
+                self.assertEqual(len(default_etag), 32)
+                self.assertNotIn('"', default_etag)
+
+                raw_logo = zlib.decompress(default_bytes)
+                self.assertEqual(len(raw_logo), 36084)
+                hdr_vals = struct.unpack_from(">IIIIIIIII", raw_logo, 0)
+                self.assertEqual(hdr_vals[:4], (0x54, 0x18, 0x3E8, 0x1F4))
+                self.assertEqual(hdr_vals[7], 3)  # num_layers == 3
+                layer0_scale_x, layer0_scale_y = struct.unpack_from(">hh", raw_logo, 0x54 + 6)
+                self.assertEqual((layer0_scale_x, layer0_scale_y), (0x4800, 0x4800))
+
+                # Default logo is served for Main + Home/Away Jersey & Cap/Scoreboard slots (0, 1, 2, 5, 6),
+                # while unused slots (3, 4, 7, 8) remain 404.
+                for s in ("1", "2", "5", "6"):
+                    with urllib.request.urlopen(f"{base}/arena_teams_data/10001/logo{s}.bin", timeout=5) as resp:
+                        self.assertEqual(resp.status, 200)
+                        s_bytes = resp.read()
+                        s_etag = resp.headers.get("ETag")
+                    self.assertEqual(s_etag, hashlib.md5(s_bytes).hexdigest())
+                    self.assertEqual(len(zlib.decompress(s_bytes)), 36084)
+                for s in ("3", "4", "7", "8"):
+                    with self.assertRaises(urllib.error.HTTPError) as ctx404:
+                        urllib.request.urlopen(f"{base}/arena_teams_data/10001/logo{s}.bin", timeout=5)
+                    self.assertEqual(ctx404.exception.code, 404)
+                    ctx404.exception.close()
+
+                # If-None-Match matching ETag returns 304 Not Modified with same ETag
+                cond_req = urllib.request.Request(
+                    f"{base}/arena_teams_data/10001/logo0.bin",
+                    headers={"If-None-Match": default_etag},
+                    method="GET",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx304:
+                    urllib.request.urlopen(cond_req, timeout=5)
+                self.assertEqual(ctx304.exception.code, 304)
+                self.assertEqual(ctx304.exception.headers.get("ETag"), default_etag)
+                ctx304.exception.close()
+
+                # Upload MAIN LOGO via x-www-form-urlencoded with unescaped '+' in base64 data
+                payload_main = b"\x00\x3f\xff\xfb\xef\xbe" + zlib.compress(b"\xfe\xff" * 400 + b"MAIN_LOGO")
+                b64_main = base64.b64encode(payload_main).decode("ascii")
+                self.assertIn("+", b64_main)
+                up_body = (
+                    f"arena_team_id=10001&creation_type=MAIN+LOGO"
+                    f"&uniform_favorite_colors=1,2,3,"
+                    f"&data={b64_main}&image={base64.b64encode(b'PREV').decode('ascii')}"
+                ).encode("ascii")
+                up_req = urllib.request.Request(
+                    f"{base}/arena_teams/upload_creation.xml",
+                    data=up_body,
+                    headers={"Content-Type": "application/x-www-form-urlencoded"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(up_req, timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+                    up_team = parse_xml(resp.read()).find("./response/arena_team")
+                    self.assertEqual(int(up_team.attrib["logo_version"]), initial_logo_ver + 1)
+                    self.assertEqual(up_team.attrib["uniform_favorite_colors"], "1,2,3,")
+
+                # Reload from disk confirms persistence
+                reloaded = LocalProfile.from_name(tmp, "logo_e2e")
+                self.assertEqual(reloaded.get_logo_bytes("0"), payload_main)
+
+                # GET logo0.bin now returns uploaded bytes with updated ETag
+                with urllib.request.urlopen(f"{base}/arena_teams_data/10001/logo0.bin", timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+                    got_main = resp.read()
+                    got_etag = resp.headers.get("ETag")
+                self.assertEqual(got_main, payload_main)
+                self.assertEqual(got_etag, hashlib.md5(payload_main).hexdigest())
+                self.assertNotEqual(got_etag, default_etag)
+
+                # Slot 2 falls back to custom MAIN LOGO until HAT HOME is explicitly uploaded
+                with urllib.request.urlopen(f"{base}/arena_teams_data/10001/logo2.bin", timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertEqual(resp.read(), payload_main)
+                    self.assertEqual(resp.headers.get("ETag"), hashlib.md5(payload_main).hexdigest())
+
+                # Upload HAT HOME (slot 2) and JERSEY AWAY (slot 5)
+                for ctype, expected_slot, payload in (
+                    ("HAT HOME", "2", b"ZLIB_HAT_HOME_PAYLOAD"),
+                    ("JERSEY AWAY", "5", b"ZLIB_JERSEY_AWAY_PAYLOAD"),
+                ):
+                    body = urllib.parse.urlencode({
+                        "creation_type": ctype,
+                        "data": base64.b64encode(payload).decode("ascii"),
+                    }).encode("utf-8")
+                    r = urllib.request.Request(
+                        f"{base}/arena_teams/upload_creation.xml",
+                        data=body,
+                        headers={"Content-Type": "application/x-www-form-urlencoded"},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(r, timeout=5) as resp:
+                        self.assertEqual(resp.status, 200)
+                    with urllib.request.urlopen(f"{base}/arena_teams_data/10001/logo{expected_slot}.bin", timeout=5) as resp:
+                        self.assertEqual(resp.status, 200)
+                        self.assertEqual(resp.read(), payload)
+                        self.assertEqual(resp.headers.get("ETag"), hashlib.md5(payload).hexdigest())
+            finally:
+                httpd.fls_server.shutdown()
+                httpd.shutdown()
+                httpd.server_close()
 
 
 if __name__ == "__main__":

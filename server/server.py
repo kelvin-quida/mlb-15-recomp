@@ -9,6 +9,7 @@ Example:
 
 import argparse
 import datetime
+import hashlib
 import json
 import mimetypes
 import re
@@ -138,8 +139,14 @@ def make_handler(state):
                     state.log(f"LOGO slot={slot} -> 404 (none)")
                     self._send_bytes(404, "text/plain", b"Not found")
                 else:
-                    state.log(f"LOGO slot={slot} ({len(data)} bytes)")
-                    self._send_bytes(200, "application/octet-stream", data)
+                    etag = hashlib.md5(data).hexdigest()
+                    inm = (self.headers.get("If-None-Match") or "").strip().strip('"').lower()
+                    if inm == etag:
+                        state.log(f"LOGO slot={slot} -> 304 (not modified, etag={etag})")
+                        self._send_bytes(304, "application/octet-stream", b"", extra_headers={"ETag": etag})
+                    else:
+                        state.log(f"LOGO slot={slot} ({len(data)} bytes, etag={etag})")
+                        self._send_bytes(200, "application/octet-stream", data, extra_headers={"ETag": etag})
                 return
 
             # Static/cached DD team.xml (/arena_teams_data/<team_id>/team.xml)
