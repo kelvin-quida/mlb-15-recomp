@@ -2030,7 +2030,7 @@ class DiamondDynastyAuditFixTests(unittest.TestCase):
             self.assertIn("hr", lb.find("./player").attrib)
             self.assertIn("sb", lb.find("./player").attrib)
             self.assertEqual(len(st.findall("./leaderboard_columns/column")), 7)
-            self.assertEqual(st.find("./leaderboard_columns/column").attrib["display_name"], "RATING")
+            self.assertEqual(st.find("./leaderboard_columns/column").attrib["display_name"], "TEAM")
             self.assertIsNotNone(st.find("./my_stats"))
 
             # Achievements & patches
@@ -2495,6 +2495,99 @@ class DiamondDynastyAuditFixTests(unittest.TestCase):
             self.assertEqual(teams[1].find("./pinch_hitters/pinch_hitter").attrib["pinch_hitter"], "R - Batted for Nova in the 7th.")
             self.assertEqual(teams[1].find("./highlights/highlight").attrib["highlight"], "HR")
             self.assertEqual(teams[1].find("./highlights/highlight").attrib["players"], "J. Doe (1)")
+
+    def test_standings_vs_history_original_rules(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            prof = LocalProfile.from_name(tmp, "standings_hist", online_id="PS3Player", stubs=1000)
+            prof.data["team"]["created"] = True
+            prof.data["team"]["name"] = "Brazil Holys"
+            prof.save()
+            router = Router(prof, RosterStore(), 10215)
+
+            # Play vs CPU win with 2 HR / 1 SB -> appears in History, does NOT affect Standings W/L
+            cpu_g = parse_xml(router.dispatch(
+                "game_player.create_game_and_join_server_cpu",
+                {"game[host_player_id]": "10001", "game[remote_player_id]": "0", "game[remote_team_id]": "6", "game[game_type]": "ARENA"},
+                {},
+            )[0]).find("./response/game").attrib["id"]
+            router.dispatch(
+                "game_player.post_stats",
+                {
+                    "game_id": cpu_g,
+                    "stats[b_runs]": "4",
+                    "stats[opp_b_runs]": "1",
+                    "stats[b_hr]": "2",
+                    "stats[b_stolen_bases]": "1",
+                    "stats[is_complete]": "true",
+                    "stats[innings_played]": "9",
+                },
+                {},
+            )
+
+            # Extra Innings loss -> appears in History, does NOT affect Standings W/L
+            xi_g = parse_xml(router.dispatch(
+                "game_player.create_game_and_join_server",
+                {"game[host_player_id]": "10001", "game[remote_player_id]": "20001", "game[remote_team_id]": "20001", "game[game_type]": "XI"},
+                {},
+            )[0]).find("./response/game").attrib["id"]
+            router.dispatch(
+                "game_player.post_stats",
+                {"game_id": xi_g, "stats[b_runs]": "1", "stats[opp_b_runs]": "5", "stats[is_complete]": "true", "stats[innings_played]": "9"},
+                {},
+            )
+
+            st_cpu = parse_xml(router.dispatch("arena_team_stats.view", {"tier": "ALL"}, {})[0]).find("./response")
+            my_st = st_cpu.find("./my_stats")
+            self.assertEqual(my_st.attrib["wins"], "0")
+            self.assertEqual(my_st.attrib["losses"], "0")
+            self.assertEqual(my_st.attrib["hr"], "2")
+            self.assertEqual(my_st.attrib["sb"], "1")
+            my_row = next(p for p in st_cpu.findall("./leaderboard/player") if p.attrib["player_id"] == "10001")
+            self.assertEqual(my_row.attrib["wins"], "0")
+            self.assertEqual(my_row.attrib["losses"], "0")
+            self.assertEqual(my_row.attrib["hr"], "2")
+            self.assertEqual(my_row.attrib["sb"], "1")
+
+            # Ranked H2H win -> DOES increment Standings W/L
+            h2h_g = parse_xml(router.dispatch(
+                "game_player.create_game_and_join_server",
+                {"game[host_player_id]": "10001", "game[remote_player_id]": "55555", "game[remote_team_id]": "55555", "game[game_type]": "ARENA"},
+                {},
+            )[0]).find("./response/game").attrib["id"]
+            router.dispatch(
+                "game_player.post_stats",
+                {"game_id": h2h_g, "stats[b_runs]": "3", "stats[opp_b_runs]": "0", "stats[is_complete]": "true", "stats[innings_played]": "9"},
+                {},
+            )
+            st_h2h = parse_xml(router.dispatch("arena_team_stats.view", {"tier": "ALL"}, {})[0]).find("./response/my_stats")
+            self.assertEqual(st_h2h.attrib["wins"], "1")
+            self.assertEqual(st_h2h.attrib["losses"], "0")
+            self.assertEqual(st_h2h.attrib["hr"], "2")
+            self.assertEqual(st_h2h.attrib["sb"], "1")
+
+            # Legacy game with host_team_id=0 (slot index) resolves home_team to player 10001 & respects home_won
+            prof.data["games"].append({
+                "id": 999001,
+                "game_id": 999001,
+                "game_type": "ARENA",
+                "host_player_id": 10001,
+                "host_team_id": 0,
+                "remote_player_id": 0,
+                "remote_team_id": 1,
+                "won": True,
+                "home_won": "false",
+                "my_runs": 0,
+                "opp_runs": 0,
+                "innings": 1,
+                "timestamp": "2026-12-25T14:29:32Z",
+            })
+            hist = parse_xml(router.dispatch("game_archive.history", {"game_type": "ALL", "page": "1"}, {})[0]).find("./response/games")
+            leg = next(el for el in hist.findall("./game") if el.attrib["id"] == "999001")
+            self.assertEqual(leg.attrib["home_player_id"], "10001")
+            self.assertEqual(leg.attrib["away_player_id"], "1")
+            self.assertEqual(leg.attrib["winning_mlb_team_id"], "1")  # home_won="false" -> away Red Sox won
+            sum_leg = parse_xml(router.dispatch("arena_game.summary", {"id": "999001"}, {})[0]).find("./response/arena_game_summary")
+            self.assertEqual(sum_leg.attrib["winning_team"], "Red Sox")
 
 
 if __name__ == "__main__":

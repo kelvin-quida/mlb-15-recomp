@@ -866,6 +866,8 @@ def _new_profile_data(online_id="PS3Player", stubs=DEFAULT_STUBS, tickets=DEFAUL
         "rating": 1500,
         "wins": 0,
         "losses": 0,
+        "ranked_wins": 0,
+        "ranked_losses": 0,
         "team_stats": {},
         "team": default_team(),
         "inventory": inventory,
@@ -1683,6 +1685,10 @@ class LocalProfile:
             # Original MLB 15 DD rules: only ranked Head-to-Head games change Elo rating.
             # Play vs CPU and Extra Innings (CPU-controlled user squads) leave rating unchanged.
             if _is_rated_h2h_game(self, entry, params):
+                if won_final:
+                    self.data["ranked_wins"] = int(self.data.get("ranked_wins", 0)) + 1
+                else:
+                    self.data["ranked_losses"] = int(self.data.get("ranked_losses", 0)) + 1
                 opp_before = int(entry.get("opp_rating") or 1500)
                 raw_delta = _compute_elo_delta(cur_rating, opp_before, won_final)
                 my_after = max(0, cur_rating + raw_delta)
@@ -3356,6 +3362,13 @@ def _resolve_summary_team_ids(profile, g):
         away_id = 20001
     else:
         away_id = int(raw_away_id)
+    # Legacy Play vs CPU records may omit home_team/away_team and store a slot index in host_team_id.
+    if (
+        home_id != profile.player_id
+        and away_id != profile.player_id
+        and int(g.get("host_player_id", -1) or -1) == profile.player_id
+    ):
+        home_id = profile.player_id
     return home_id, away_id
 
 
@@ -4198,8 +4211,13 @@ def standings_xml(profile, params=None, roster_players=None):
 
     team = profile.data.get("team", default_team())
     rating = int(profile.data.get("rating", 1500))
-    wins = int(profile.data.get("wins", 0))
-    losses = int(profile.data.get("losses", 0))
+    # Original MLB 15 DD rules: competitive Standings track only ranked Head-to-Head W/L,
+    # not Play vs CPU or Extra Innings. HR/SB come from real accumulated team_stats.
+    wins = int(profile.data.get("ranked_wins", 0))
+    losses = int(profile.data.get("ranked_losses", 0))
+    ts = profile.data.get("team_stats", {}) or {}
+    my_hr = int(ts.get("b_hr", 0))
+    my_sb = int(ts.get("b_sb", 0))
     p_stats = _profile_team_stats_attrs(profile)
     sq_stats = compute_squad_stats(profile)
     entries = [{
@@ -4214,6 +4232,8 @@ def standings_xml(profile, params=None, roster_players=None):
         "losses": losses,
         "avg": p_stats["team_avg"],
         "era": p_stats["team_era"],
+        "hr": my_hr,
+        "sb": my_sb,
         "hue": int(team.get("primary_hue", 149)),
         "sat": int(team.get("primary_saturation", 204)),
         "bright": int(team.get("primary_brightness", 166)),
@@ -4282,6 +4302,7 @@ def standings_xml(profile, params=None, roster_players=None):
 
     key_map = {
         "rating": lambda e: e["rating"],
+        "name": lambda e: str(e["name"]).lower(),
         "wins": lambda e: e["wins"],
         "losses": lambda e: e["losses"],
         "avg": lambda e: float(e["avg"]) if str(e["avg"]).replace(".", "").isdigit() else 0.0,
@@ -4300,7 +4321,7 @@ def standings_xml(profile, params=None, roster_players=None):
     slice_rows = entries[(page - 1) * per_page : page * per_page]
 
     cols = (
-        ("rating", "RATING", "true"),
+        ("name", "TEAM", "false"),
         ("wins", "W", "true"),
         ("losses", "L", "true"),
         ("avg", "AVG", "true"),
@@ -4349,8 +4370,8 @@ def standings_xml(profile, params=None, roster_players=None):
         "losses": losses,
         "avg": p_stats["team_avg"],
         "era": p_stats["team_era"],
-        "hr": int(wins) * 2,
-        "sb": int(wins),
+        "hr": my_hr,
+        "sb": my_sb,
     })
     players_xml = "".join(elem("player", e) for e in slice_rows)
     return (
@@ -4883,7 +4904,10 @@ def game_history_xml(profile, params=None):
         home_mlb = home_id if 0 <= home_id < 30 else 30
         away_mlb = away_id if 0 <= away_id < 30 else 30
         innings = max(1, int(g.get("innings", 9)))
-        home_won = bool(g.get("won", True)) == player_is_home
+        if "home_won" in g and str(g["home_won"]).strip() != "":
+            home_won = str(g["home_won"]).strip().lower() in ("true", "1")
+        else:
+            home_won = bool(g.get("won", True)) == player_is_home
         inn_away = [0] * 9
         inn_home = [0] * 9
         for r_idx in range(away_runs):
