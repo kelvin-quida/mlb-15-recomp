@@ -1413,11 +1413,32 @@ class DiamondDynastyPlayTests(unittest.TestCase):
                     self.assertEqual(root.find("./status/id").text, "0")
                     self.assertIsNotNone(root.find("./response/arena_players"))
 
-                # Non-local team logo returns 404 cleanly
-                with self.assertRaises(urllib.error.HTTPError) as ctx:
-                    urllib.request.urlopen(f"{base}/arena_teams_data/20001/logo0.bin", timeout=5)
-                self.assertEqual(ctx.exception.code, 404)
-                ctx.exception.close()
+                # XI CPU team default logo returns 200 with ETag, decompresses to 36084B (0x8CF4), and honors 304
+                with urllib.request.urlopen(f"{base}/arena_teams_data/20001/logo0.bin", timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+                    etag = resp.headers.get("ETag", "").strip('"')
+                    self.assertTrue(etag)
+                    logo_bytes = resp.read()
+                    self.assertEqual(len(zlib.decompress(logo_bytes)), 36084)
+
+                req_304 = urllib.request.Request(
+                    f"{base}/arena_teams_data/20001/logo0.bin",
+                    headers={"If-None-Match": etag},
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx304:
+                    urllib.request.urlopen(req_304, timeout=5)
+                self.assertEqual(ctx304.exception.code, 304)
+                ctx304.exception.close()
+
+                # Unused XI logo slot and unknown team logo still return 404 cleanly
+                for missing_path in (
+                    "/arena_teams_data/20001/logo3.bin",
+                    "/arena_teams_data/99999/logo0.bin",
+                ):
+                    with self.assertRaises(urllib.error.HTTPError) as ctx:
+                        urllib.request.urlopen(f"{base}{missing_path}", timeout=5)
+                    self.assertEqual(ctx.exception.code, 404)
+                    ctx.exception.close()
 
                 self.assertEqual(state.unhandled_routes, [])
             finally:
@@ -2883,6 +2904,119 @@ class DiamondDynastyAuditFixTests(unittest.TestCase):
 
             vc = parse_xml(router.dispatch("arena_player.view_card", {"id": "14452"}, {})[0]).find("./response/player")
             self.assertEqual(vc.attrib["htwt_v"], "6'4\"/255 LBS")
+
+    def test_step1_dd_tab_xi_standings_hsv_and_legend_filter(self):
+        from dd import XI_CPU_TEAM_BY_ID, _compute_xi_team_ratings, team_xml_for_id
+
+        content_dir = Path(__file__).resolve().parent / "content"
+        zip_path = content_dir / "live_roster.zip"
+        rosters = RosterStore(content_dir) if zip_path.is_file() else RosterStore()
+        roster = rosters.load_players() if zip_path.is_file() else None
+
+        with tempfile.TemporaryDirectory() as tmp:
+            prof = LocalProfile.from_name(tmp, "step1_test", online_id="PS3Player", roster_players=roster)
+            prof.data["team"]["created"] = True
+            prof.save()
+            router = Router(prof, rosters, 10215)
+
+            # 1. Created DD player appears in My Squad DD star tab (current_tab=0)
+            dd_before = parse_xml(
+                router.dispatch("arena_squad.view_inventory", {"filter_pos_name": "DD"}, {})[0]
+            ).find("./response")
+            self.assertEqual(dd_before.find("./current_tab").attrib["current_tab"], "0")
+            self.assertEqual(len(dd_before.findall("./arena_cards/arena_card")), 0)
+
+            router.dispatch(
+                "arena_player.create_dd_player",
+                {"first_name": "My", "last_name": "Legend", "age": "24", "jersey_number": "7"},
+                {},
+            )
+            dd_after = parse_xml(
+                router.dispatch("arena_squad.view_inventory", {"filter_pos_name": "DD"}, {})[0]
+            ).find("./response")
+            self.assertEqual(dd_after.find("./current_tab").attrib["current_tab"], "0")
+            dd_cards = dd_after.findall("./arena_cards/arena_card")
+            self.assertEqual([c.attrib["id"] for c in dd_cards], ["99001"])
+
+            # 2. Standings emits computed XI team ratings (not hardcoded 70/70/65/70/70/70)
+            st = parse_xml(
+                router.dispatch("arena_team_stats.view", {"tier": "ALL", "sort_column": "rating", "sort_order": "desc"}, {})[0]
+            ).find("./response/leaderboard")
+            xi_expected = _compute_xi_team_ratings(XI_CPU_TEAM_BY_ID[20006], roster)
+            xi_row = next(p for p in st.findall("./player") if p.attrib["team_id"] == "20006")
+            self.assertEqual(xi_row.attrib["topstatv1"], str(xi_expected["con_val"]))
+            self.assertEqual(xi_row.attrib["topstatv2"], str(xi_expected["pwr_val"]))
+            self.assertEqual(xi_row.attrib["topstatv3"], str(xi_expected["spd_val"]))
+            self.assertEqual(xi_row.attrib["topstatv4"], str(xi_expected["def_val"]))
+            self.assertEqual(xi_row.attrib["topstatv5"], str(xi_expected["pit_val"]))
+            self.assertEqual(xi_row.attrib["topstatv6"], str(xi_expected["ovr_val"]))
+            self.assertNotEqual(
+                (xi_row.attrib["topstatv1"], xi_row.attrib["topstatv2"], xi_row.attrib["topstatv3"],
+                 xi_row.attrib["topstatv4"], xi_row.attrib["topstatv5"], xi_row.attrib["topstatv6"]),
+                ("70", "70", "65", "70", "70", "70"),
+            )
+
+            # 3. Fallback team_xml_for_id and summary/history HSV for XI team 20004 (raw hue=355) are PS3 bytes (0..255)
+            fb_el = ET.fromstring(team_xml_for_id(prof, 99999))
+            self.assertEqual(
+                (int(fb_el.attrib["primary_hue"]), int(fb_el.attrib["primary_saturation"]), int(fb_el.attrib["primary_brightness"])),
+                _hsv_to_ps3(210, 80, 65),
+            )
+            self.assertEqual(
+                (int(fb_el.attrib["secondary_hue"]), int(fb_el.attrib["secondary_saturation"]), int(fb_el.attrib["secondary_brightness"])),
+                _hsv_to_ps3(0, 0, 95),
+            )
+            self.assertEqual(
+                (int(fb_el.attrib["tertiary_hue"]), int(fb_el.attrib["tertiary_saturation"]), int(fb_el.attrib["tertiary_brightness"])),
+                _hsv_to_ps3(35, 90, 85),
+            )
+
+            g_id = parse_xml(router.dispatch(
+                "game_player.create_game_and_join_server",
+                {"game[host_player_id]": "10001", "game[remote_player_id]": "20004", "game[remote_team_id]": "20004", "game[game_type]": "XI"},
+                {},
+            )[0]).find("./response/game").attrib["id"]
+            router.dispatch(
+                "game_player.post_stats",
+                {"game_id": g_id, "stats[b_runs]": "4", "stats[opp_b_runs]": "2", "stats[is_complete]": "true", "stats[innings_played]": "9"},
+                {},
+            )
+            expected_20004 = _hsv_to_ps3(355, 82, 68)
+            summary_el = parse_xml(
+                router.dispatch("arena_game.summary", {"game_id": g_id}, {})[0]
+            ).find("./response/arena_game_summary")
+            self.assertEqual(
+                (int(summary_el.attrib["away_primary_hue"]), int(summary_el.attrib["away_primary_saturation"]), int(summary_el.attrib["away_primary_brightness"])),
+                expected_20004,
+            )
+            for k in ("home_primary_hue", "home_primary_saturation", "home_primary_brightness",
+                      "away_primary_hue", "away_primary_saturation", "away_primary_brightness",
+                      "win_primary_hue", "win_primary_saturation", "win_primary_brightness",
+                      "lose_primary_hue", "lose_primary_saturation", "lose_primary_brightness"):
+                self.assertTrue(0 <= int(summary_el.attrib[k]) <= 255, f"{k}={summary_el.attrib[k]}")
+
+            hist_game = next(
+                el for el in parse_xml(router.dispatch("game_archive.history", {"game_type": "ALL", "page": "1"}, {})[0]).findall("./response/games/game")
+                if el.attrib["id"] == g_id
+            )
+            self.assertEqual(
+                (int(hist_game.attrib["away_primary_hue"]), int(hist_game.attrib["away_primary_saturation"]), int(hist_game.attrib["away_primary_brightness"])),
+                expected_20004,
+            )
+
+            # 4. Marketplace dynamic_filters exposes LEGEND and filtering returns Legends when live_roster.zip is loaded
+            mv = parse_xml(
+                router.dispatch("marketplace.view", {"page": "1", "main_filter": "MLB_PLAYER"}, {})[0]
+            ).find("./response")
+            dyn_val = mv.find("./dynamic_filters").attrib["dynamic_filter"]
+            self.assertIn("LEGEND", dyn_val.split(","))
+            if roster:
+                mv_leg = parse_xml(
+                    router.dispatch("marketplace.view", {"page": "1", "main_filter": "LEGEND"}, {})[0]
+                ).findall("./response/items/item")
+                self.assertGreater(len(mv_leg), 0)
+                for item in mv_leg:
+                    self.assertTrue(item.attrib.get("i_am_legend") == "true" or item.attrib.get("rarity_id") == "5")
 
 
 if __name__ == "__main__":

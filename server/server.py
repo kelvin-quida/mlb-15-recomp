@@ -18,7 +18,7 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from dd import DEFAULT_STUBS, DEFAULT_TICKETS, LocalProfile, team_xml_for_id
+from dd import DEFAULT_STUBS, DEFAULT_TICKETS, LocalProfile, get_logo_bytes_for_team, team_xml_for_id
 from fls import FLSServer
 from rosters import RosterStore
 from routes import KNOWN_ROUTES, Router
@@ -130,22 +130,20 @@ def make_handler(state):
             logo_match = _LOGO_PATH_RE.match(clean_path)
             if logo_match:
                 team_id_str, slot = logo_match.group(1), logo_match.group(2)
-                if team_id_str is not None and int(team_id_str) != state.profile.player_id:
-                    state.log(f"LOGO team_id={team_id_str} slot={slot} -> 404 (none)")
-                    self._send_bytes(404, "text/plain", b"Not found")
-                    return
-                data = state.profile.get_logo_bytes(slot)
+                req_tid = int(team_id_str) if team_id_str is not None else None
+                data = get_logo_bytes_for_team(state.profile, req_tid, slot)
+                tid_label = f"team_id={team_id_str} " if team_id_str is not None else ""
                 if data is None:
-                    state.log(f"LOGO slot={slot} -> 404 (none)")
+                    state.log(f"LOGO {tid_label}slot={slot} -> 404 (none)")
                     self._send_bytes(404, "text/plain", b"Not found")
                 else:
                     etag = hashlib.md5(data).hexdigest()
                     inm = (self.headers.get("If-None-Match") or "").strip().strip('"').lower()
                     if inm == etag:
-                        state.log(f"LOGO slot={slot} -> 304 (not modified, etag={etag})")
+                        state.log(f"LOGO {tid_label}slot={slot} -> 304 (not modified, etag={etag})")
                         self._send_bytes(304, "application/octet-stream", b"", extra_headers={"ETag": etag})
                     else:
-                        state.log(f"LOGO slot={slot} ({len(data)} bytes, etag={etag})")
+                        state.log(f"LOGO {tid_label}slot={slot} ({len(data)} bytes, etag={etag})")
                         self._send_bytes(200, "application/octet-stream", data, extra_headers={"ETag": etag})
                 return
 

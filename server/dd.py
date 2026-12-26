@@ -2025,6 +2025,8 @@ def _card_matches_pos_filter(card, pos_filter):
     flt = str(pos_filter or "").strip().upper()
     if flt == "ALL":
         return True
+    if flt == "DD":
+        return bool(card.get("is_dd_player"))
     is_pit = _is_pitcher_card(card)
     if flt in ("SP", "RP", "CP"):
         if not is_pit:
@@ -3404,6 +3406,9 @@ def team_xml_for_id(profile, team_id, roster_players=None):
         return team_xml(profile)
     # Fallback valid <arena_team> so client caches the entry and does not spin-loop.
     tid = int(team_id)
+    p_h, p_s, p_b = _hsv_to_ps3(210, 80, 65)
+    s_h, s_s, s_b = _hsv_to_ps3(0, 0, 95)
+    t_h, t_s, t_b = _hsv_to_ps3(35, 90, 85)
     return elem("arena_team", {
         "id": tid,
         "name": f"Team {tid}",
@@ -3417,20 +3422,55 @@ def team_xml_for_id(profile, team_id, roster_players=None):
         "away_uniform_id": 1,
         "home_uniform_team_id": 1,
         "away_uniform_team_id": 1,
-        "primary_hue": 210,
-        "primary_saturation": 80,
-        "primary_brightness": 65,
-        "secondary_hue": 0,
-        "secondary_saturation": 0,
-        "secondary_brightness": 95,
-        "tertiary_hue": 35,
-        "tertiary_saturation": 90,
-        "tertiary_brightness": 85,
+        "primary_hue": p_h,
+        "primary_saturation": p_s,
+        "primary_brightness": p_b,
+        "secondary_hue": s_h,
+        "secondary_saturation": s_s,
+        "secondary_brightness": s_b,
+        "tertiary_hue": t_h,
+        "tertiary_saturation": t_s,
+        "tertiary_brightness": t_b,
         "logo_id": 0,
         "logo_version": 1,
         "has_team": 1,
         "dh_enabled": "false",
     })
+
+
+def get_logo_bytes_for_team(profile, team_id, slot):
+    """Return logo bytes for the local player or generated default logo for XI CPU teams."""
+    if team_id is None or int(team_id) == profile.player_id:
+        return profile.get_logo_bytes(slot)
+    xi = get_xi_cpu_team(team_id)
+    if xi is not None and str(slot) in _DEFAULT_LOGO_SLOTS:
+        p_h, p_s, p_b = _hsv_to_ps3(
+            xi.get("primary_hue", 210),
+            xi.get("primary_saturation", 80),
+            xi.get("primary_brightness", 65),
+        )
+        s_h, s_s, s_b = _hsv_to_ps3(
+            xi.get("secondary_hue", 0),
+            xi.get("secondary_saturation", 0),
+            xi.get("secondary_brightness", 95),
+        )
+        t_h, t_s, t_b = _hsv_to_ps3(
+            xi.get("tertiary_hue", 35),
+            xi.get("tertiary_saturation", 90),
+            xi.get("tertiary_brightness", 85),
+        )
+        return build_default_logo_bin({
+            "primary_hue": p_h,
+            "primary_saturation": p_s,
+            "primary_brightness": p_b,
+            "secondary_hue": s_h,
+            "secondary_saturation": s_s,
+            "secondary_brightness": s_b,
+            "tertiary_hue": t_h,
+            "tertiary_saturation": t_s,
+            "tertiary_brightness": t_b,
+        })
+    return None
 
 
 def _resolve_team_summary_meta(profile, tid):
@@ -3442,9 +3482,9 @@ def _resolve_team_summary_meta(profile, tid):
             profile.username,
             int(profile.data.get("rating", 1500)),
             (
-                int(team.get("primary_hue", 210)),
-                int(team.get("primary_saturation", 80)),
-                int(team.get("primary_brightness", 65)),
+                int(team.get("primary_hue", 149)),
+                int(team.get("primary_saturation", 204)),
+                int(team.get("primary_brightness", 166)),
             ),
         )
     mlb = get_mlb_cpu_team(tid)
@@ -3463,13 +3503,13 @@ def _resolve_team_summary_meta(profile, tid):
             xi["team_location"],
             xi["team_user"],
             xi["team_rating"],
-            (
+            _hsv_to_ps3(
                 xi.get("primary_hue", 15),
                 xi.get("primary_saturation", 85),
                 xi.get("primary_brightness", 75),
             ),
         )
-    return ("CPU", "MLB", "CPU", 1500, (15, 85, 75))
+    return ("CPU", "MLB", "CPU", 1500, _hsv_to_ps3(15, 85, 75))
 
 
 def _resolve_summary_team_ids(profile, g):
@@ -4089,7 +4129,7 @@ def marketplace_view_xml(profile, params, catalog_items=None, roster_players=Non
         items_xml.append(elem("item", attrs))
 
     has_new = 1 if profile.data.get("market_has_new_completed") else 0
-    dyn_opts = "ALL,DIAMOND,GOLD,SILVER,BRONZE,COMMON"
+    dyn_opts = "ALL,LEGEND,DIAMOND,GOLD,SILVER,BRONZE,COMMON"
     mf_xml = "".join(elem("filter", {"name": label, "value": val}) for label, val in _MARKET_MAIN_FILTERS)
     return (
         elem("items", {"count": len(slice_rows), "total_pages": total_pages, "page": page, "has_newly_completed_orders": has_new}, "".join(items_xml))
@@ -4478,12 +4518,12 @@ def standings_xml(profile, params=None, roster_players=None):
             "hue": xh,
             "sat": xs,
             "bright": xb,
-            "topstatv1": int(xr.get("contact", 70)),
-            "topstatv2": int(xr.get("power", 70)),
-            "topstatv3": int(xr.get("speed", 65)),
-            "topstatv4": int(xr.get("defense", 70)),
-            "topstatv5": int(xr.get("pitching", 70)),
-            "topstatv6": int(xr.get("overall", 70)),
+            "topstatv1": int(xr.get("con_val", 70)),
+            "topstatv2": int(xr.get("pwr_val", 70)),
+            "topstatv3": int(xr.get("spd_val", 65)),
+            "topstatv4": int(xr.get("def_val", 70)),
+            "topstatv5": int(xr.get("pit_val", 70)),
+            "topstatv6": int(xr.get("ovr_val", 70)),
             "topstatv7": int(xi["team_rating"]),
             "topstatv8": int(xi["wins"]),
             "topstatv9": int(xi["losses"]),
