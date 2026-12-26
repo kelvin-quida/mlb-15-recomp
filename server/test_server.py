@@ -2262,6 +2262,240 @@ class DiamondDynastyAuditFixTests(unittest.TestCase):
                 httpd.shutdown()
                 httpd.server_close()
 
+    def test_original_dd_rating_rules(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            prof = LocalProfile.from_name(tmp, "rating_rules", online_id="PS3Player", stubs=1000)
+            prof.data["team"]["created"] = True
+            prof.data["team"]["name"] = "Brazil Holys"
+            prof.save()
+            router = Router(prof, RosterStore(), 10215)
+
+            # 1. Play vs CPU win/loss -> rating unchanged (0)
+            cpu_g = parse_xml(router.dispatch(
+                "game_player.create_game_and_join_server_cpu",
+                {"game[host_player_id]": "10001", "game[remote_player_id]": "0", "game[remote_team_id]": "6", "game[game_type]": "ARENA"},
+                {},
+            )[0]).find("./response/game").attrib["id"]
+            cpu_res = parse_xml(router.dispatch(
+                "game_player.post_stats",
+                {"game_id": cpu_g, "stats[b_runs]": "0", "stats[opp_b_runs]": "0", "stats[is_complete]": "false", "stats[innings_played]": "1"},
+                {},
+            )[0]).find("./response/game")
+            self.assertEqual(cpu_res.attrib["rating"], "1500")
+            self.assertEqual(cpu_res.attrib["rating_change"], "0")
+            self.assertEqual(prof.data["losses"], 1)
+
+            # 2. Extra Innings win -> rating unchanged (0)
+            xi_g = parse_xml(router.dispatch(
+                "game_player.create_game_and_join_server",
+                {"game[host_player_id]": "10001", "game[remote_player_id]": "20003", "game[remote_team_id]": "20003", "game[game_type]": "XI"},
+                {},
+            )[0]).find("./response/game").attrib["id"]
+            xi_res = parse_xml(router.dispatch(
+                "game_player.post_stats",
+                {"game_id": xi_g, "stats[b_runs]": "4", "stats[opp_b_runs]": "1", "stats[is_complete]": "true", "stats[innings_played]": "9"},
+                {},
+            )[0]).find("./response/game")
+            self.assertEqual(xi_res.attrib["rating"], "1500")
+            self.assertEqual(xi_res.attrib["rating_change"], "0")
+            self.assertEqual(prof.data["wins"], 1)
+
+            # 3. Ranked Head-to-Head win (1500 vs 1600) -> Elo increases > 16, opponent drops equally
+            h2h_win = parse_xml(router.dispatch(
+                "game_player.create_game_and_join_server",
+                {
+                    "game[host_player_id]": "10001",
+                    "game[host_team_id]": "10001",
+                    "game[remote_player_id]": "55555",
+                    "game[remote_team_id]": "55555",
+                    "game[game_type]": "ARENA",
+                    "game[opp_rating]": "1600",
+                },
+                {},
+            )[0]).find("./response/game").attrib["id"]
+            h2h_res = parse_xml(router.dispatch(
+                "game_player.post_stats",
+                {"game_id": h2h_win, "stats[b_runs]": "5", "stats[opp_b_runs]": "3", "stats[is_complete]": "true", "stats[innings_played]": "9"},
+                {},
+            )[0]).find("./response/game")
+            delta_win = int(h2h_res.attrib["rating_change"])
+            self.assertEqual(delta_win, 20)
+            self.assertEqual(prof.data["rating"], 1520)
+
+            h2h_sum = parse_xml(router.dispatch("arena_game.summary", {"id": h2h_win}, {})[0]).find("./response/arena_game_summary")
+            self.assertEqual(h2h_sum.find("./home_team").attrib["rating_init"], "1500")
+            self.assertEqual(h2h_sum.find("./home_team").attrib["rating_change"], "20")
+            self.assertEqual(h2h_sum.find("./home_team").attrib["rating_end"], "1520")
+            self.assertEqual(h2h_sum.find("./away_team").attrib["rating_init"], "1600")
+            self.assertEqual(h2h_sum.find("./away_team").attrib["rating_change"], "-20")
+            self.assertEqual(h2h_sum.find("./away_team").attrib["rating_end"], "1580")
+
+            # History reports is_ai_game correctly
+            hist = parse_xml(router.dispatch("game_archive.history", {}, {})[0]).find("./response/games")
+            hist_by_id = {el.attrib["id"]: el.attrib for el in hist.findall("./game")}
+            self.assertEqual(hist_by_id[cpu_g]["is_ai_game"], "true")
+            self.assertEqual(hist_by_id[xi_g]["is_ai_game"], "true")
+            self.assertEqual(hist_by_id[h2h_win]["is_ai_game"], "false")
+
+            # 4. Ranked Head-to-Head forfeit / disconnect -> loss + Elo drop (no double settle on finish)
+            h2h_fq = parse_xml(router.dispatch(
+                "game_player.create_game_and_join_server",
+                {
+                    "game[host_player_id]": "10001",
+                    "game[remote_player_id]": "66666",
+                    "game[remote_team_id]": "66666",
+                    "game[game_type]": "ARENA",
+                    "game[opp_rating]": "1520",
+                },
+                {},
+            )[0]).find("./response/game").attrib["id"]
+            forf_res = parse_xml(router.dispatch("game_player.forfeit", {"game_id": h2h_fq}, {})[0]).find("./response/game")
+            self.assertEqual(forf_res.attrib["status"], "forfeit")
+            self.assertEqual(forf_res.attrib["rating_change"], "-16")
+            self.assertEqual(prof.data["rating"], 1504)
+            self.assertEqual(prof.data["losses"], 2)
+            fin_again = parse_xml(router.dispatch("game_player.finish", {"game_id": h2h_fq}, {})[0]).find("./response/game")
+            self.assertEqual(fin_again.attrib["rating"], "1504")
+            self.assertEqual(prof.data["losses"], 2)
+
+            # 5. Friendly Quit -> no W/L, no stubs, 0 rating change
+            stubs_before = prof.stubs
+            wins_before = prof.data["wins"]
+            losses_before = prof.data["losses"]
+            fq_g = parse_xml(router.dispatch(
+                "game_player.create_game_and_join_server",
+                {
+                    "game[host_player_id]": "10001",
+                    "game[remote_player_id]": "77777",
+                    "game[remote_team_id]": "77777",
+                    "game[game_type]": "ARENA",
+                    "game[opp_rating]": "1500",
+                },
+                {},
+            )[0]).find("./response/game").attrib["id"]
+            fq_res = parse_xml(router.dispatch("game_player.friendly_quit", {"game_id": fq_g}, {})[0]).find("./response/game")
+            self.assertEqual(fq_res.attrib["status"], "cancelled")
+            self.assertEqual(fq_res.attrib["rating_change"], "0")
+            self.assertEqual(prof.data["rating"], 1504)
+            self.assertEqual(prof.data["wins"], wins_before)
+            self.assertEqual(prof.data["losses"], losses_before)
+            self.assertEqual(prof.stubs, stubs_before)
+            fq_sum = parse_xml(router.dispatch("arena_game.summary", {"id": fq_g}, {})[0]).find("./response/arena_game_summary")
+            self.assertEqual(fq_sum.attrib["winning_team"], "")
+            self.assertEqual(fq_sum.find("./home_team").attrib["rating_change"], "0")
+            self.assertEqual(fq_sum.find("./away_team").attrib["rating_change"], "0")
+
+    def test_game_log_create_view_and_boxscore_schema(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            prof = LocalProfile.from_name(tmp, "gamelog_box", online_id="PS3Player", stubs=1000)
+            prof.data["team"]["created"] = True
+            prof.data["team"]["name"] = "Brazil Holys"
+            prof.save()
+            router = Router(prof, RosterStore(), 10215)
+
+            # Create a Play vs CPU game (Indians away=6, Brazil Holys home=10001)
+            gid = parse_xml(router.dispatch(
+                "game_player.create_game_and_join_server_cpu",
+                {"game[host_player_id]": "10001", "game[remote_player_id]": "0", "game[remote_team_id]": "6", "game[game_type]": "ARENA"},
+                {},
+            )[0]).find("./response/game").attrib["id"]
+            router.dispatch(
+                "game_player.post_stats",
+                {
+                    "game_id": gid,
+                    "stats[b_runs]": "3",
+                    "stats[opp_b_runs]": "1",
+                    "stats[b_hits]": "7",
+                    "stats[opp_b_hits]": "4",
+                    "stats[f_errors]": "0",
+                    "stats[opp_f_errors]": "1",
+                    "stats[innings_played]": "9",
+                    "stats[is_complete]": "true",
+                    "stats[win_p_name]": "Ivan Nova",
+                    "stats[lose_p_name]": "Gavin Floyd",
+                },
+                {},
+            )
+            router.dispatch(
+                "arena_player.update_stats",
+                {"game_id": gid, "home_team": "10001", "away_team": "6", "cpu_team": "6", "home_won": "true", "inning": "9"},
+                {},
+            )
+
+            # 1. Fallback game_log.view works BEFORE game_log.create is called (legacy games)
+            fb_root = parse_xml(router.dispatch("game_log.view", {"game_id": gid}, {})[0])
+            fb_gl = fb_root.find("./response/game_log")
+            self.assertIsNotNone(fb_gl)
+            self.assertEqual(fb_gl.attrib["game_id"], gid)
+            self.assertIn("Brazil Holys 3", fb_gl.attrib["log_data"])
+            self.assertIn("Indians 1", fb_gl.attrib["log_data"])
+            fb_teams = fb_gl.findall("./boxscore/team")
+            self.assertEqual(len(fb_teams), 2)
+            self.assertEqual(fb_teams[0].attrib["team_name"], "Indians")
+            self.assertEqual(fb_teams[1].attrib["team_name"], "Brazil Holys")
+            for t_el in fb_teams:
+                ls = t_el.find("./linescore")
+                self.assertIsNotNone(ls)
+                for attr in ("box_r", "box_h", "box_e"):
+                    self.assertGreaterEqual(len(ls.attrib[attr].split(",")), 9)
+                self.assertIsNotNone(t_el.find("./batting_totals"))
+                self.assertIsNotNone(t_el.find("./pitching_totals"))
+                self.assertIsNotNone(t_el.find("./batting_stats"))
+                self.assertIsNotNone(t_el.find("./pitching_stats"))
+                self.assertIsNotNone(t_el.find("./pinch_hitters"))
+                self.assertIsNotNone(t_el.find("./pinch_runners"))
+                self.assertIsNotNone(t_el.find("./highlights"))
+
+            # 2. Enriched arena_game.details includes team metadata and linescore
+            det = parse_xml(router.dispatch("arena_game.details", {"id": gid}, {})[0]).find("./response/arena_game_details")
+            self.assertEqual(det.find("./home_team").attrib["name"], "Brazil Holys")
+            self.assertEqual(det.find("./away_team").attrib["name"], "Indians")
+            self.assertEqual(det.find("./linescore").attrib["home_runs"], "3")
+            self.assertEqual(det.find("./linescore").attrib["away_runs"], "1")
+
+            # 3. game_log.create with lenient concatenated JSON (trailing commas & .xxx floats)
+            box_payload = (
+                '{"innings":[{"inning":1,"home":2,"away":0},{"inning":2,"home":0,"away":1},],'
+                '"home":{"hits":7,"runs":3,"errors":0},"away":{"hits":4,"runs":1,"errors":1}}'
+                '{"team":{"player_id":10001,"team_id":10001,"team_name":"Brazil Holys",'
+                '"batting_stats":[{"player_name":"J. Doe","ab":4,"r":1,"h":2,"rbi":2,"bb":0,"so":1,"avg":.500},],'
+                '"batting_totals":{"ab":30,"r":3,"h":7,"rbi":3,"bb":2,"so":6},'
+                '"pinch_hitters":[{"pinch_hitter":"R - Batted for Nova in the 7th."},],'
+                '"pinch_runners":[],'
+                '"pitching_stats":[{"player_name":"I. Nova","ip":9.0,"r":1,"h":4,"er":1,"bb":1,"so":8,"era":1.00},],'
+                '"pitching_totals":{"ip":9.0,"r":1,"h":4,"er":1,"bb":1,"so":8},'
+                '"highlights":[{"highlight":"HR","players":"J. Doe (1)"},]}}'
+                '{"team":{"player_id":0,"team_id":6,"team_name":"Indians",'
+                '"batting_stats":[{"player_name":"M. Brantley","ab":4,"r":1,"h":2,"rbi":0,"bb":0,"so":0,"avg":.500},],'
+                '"pitching_stats":[{"player_name":"G. Floyd","ip":8.0,"r":3,"h":7,"er":3,"bb":2,"so":5,"era":3.38},]}}'
+            )
+            log_text = "Top 1st: Indians score 0\nBottom 1st: J. Doe hits 2-run HR\nFinal: Brazil Holys 3, Indians 1"
+            _, ok = router.dispatch(
+                "game_log.create",
+                {"game_id": gid, "stadium_id": "1", "log_data": log_text, "boxscore": box_payload},
+                {},
+            )
+            self.assertTrue(ok)
+
+            # game_log.view returns exact parsed XML with away=teams[0], home=teams[1], and preserved newlines
+            gl_el = parse_xml(router.dispatch("game_log.view", {"game_id": gid}, {})[0]).find("./response/game_log")
+            self.assertEqual(gl_el.attrib["log_data"], log_text)
+            teams = gl_el.findall("./boxscore/team")
+            self.assertEqual(len(teams), 2)
+            # Reordered by team_id so away (Indians=6) is [0] and home (Brazil Holys=10001) is [1]
+            self.assertEqual(teams[0].attrib["team_id"], "6")
+            self.assertEqual(teams[1].attrib["team_id"], "10001")
+            self.assertTrue(teams[1].find("./linescore").attrib["box_r"].startswith("2,0,"))
+            self.assertTrue(teams[0].find("./linescore").attrib["box_r"].startswith("0,1,"))
+            b0 = teams[1].find("./batting_stats/batting_stat")
+            self.assertEqual(b0.attrib["player_name"], "J. Doe")
+            self.assertEqual(b0.attrib["avg"], "0.500")
+            self.assertEqual(teams[1].find("./batting_totals").attrib["h"], "7")
+            self.assertEqual(teams[1].find("./pitching_stats/pitching_stat").attrib["era"], "1.00")
+            self.assertEqual(teams[1].find("./pinch_hitters/pinch_hitter").attrib["pinch_hitter"], "R - Batted for Nova in the 7th.")
+            self.assertEqual(teams[1].find("./highlights/highlight").attrib["highlight"], "HR")
+            self.assertEqual(teams[1].find("./highlights/highlight").attrib["players"], "J. Doe (1)")
+
 
 if __name__ == "__main__":
     unittest.main()

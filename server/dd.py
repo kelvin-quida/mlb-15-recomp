@@ -16,6 +16,7 @@ import re
 import struct
 import uuid
 import xml.etree.ElementTree as ET
+from xml.sax.saxutils import quoteattr
 import zlib
 from pathlib import Path
 
@@ -1488,12 +1489,19 @@ class LocalProfile:
         self.save()
         return True
 
-    def create_game(self, params=None):
+    def create_game(self, params=None, *, is_cpu_game=False):
         params = params or {}
         game_id = int(self.data.get("next_game_id", 100001))
         if game_id <= 0:
             game_id = 100001
         self.data["next_game_id"] = game_id + 1
+        raw_opp_rating = (
+            params.get("game[opp_rating]")
+            or params.get("game[remote_rating]")
+            or params.get("opp_rating")
+            or params.get("remote_rating")
+        )
+        opp_rating = bounded_int(raw_opp_rating, 0, minimum=1) if raw_opp_rating not in (None, "") else 0
         pending = self.data.setdefault("pending_games", {})
         pending[str(game_id)] = {
             "id": game_id,
@@ -1505,12 +1513,15 @@ class LocalProfile:
             "remote_team_id": bounded_int(params.get("game[remote_team_id]"), 0),
             "game_type": xml_text(params.get("game[game_type]", "ARENA"), 32),
             "stadium": xml_text(params.get("game[stadium]", ""), 64),
+            "is_cpu_game": bool(is_cpu_game),
+            "cpu_team": xml_text(params.get("cpu_team", params.get("game[cpu_team]", "")), 64),
+            "opp_rating": opp_rating,
             "settled": False,
         }
         self.save()
         return game_id
 
-    def record_game(self, params, files=None, *, settle=True):
+    def record_game(self, params, files=None, *, settle=True, force_loss=False, friendly_quit=False):
         params = params or {}
         pending = self.data.setdefault("pending_games", {})
         games = self.data.setdefault("games", [])
@@ -1566,11 +1577,21 @@ class LocalProfile:
             or (pending_entry and pending_entry.get("settled"))
         )
 
+        raw_opp_rating = (
+            params.get("opp_rating")
+            or params.get("opponent_rating")
+            or params.get("stats[opp_rating]")
+            or params.get("remote_rating")
+        )
+        param_opp_rating = bounded_int(raw_opp_rating, 0, minimum=1) if raw_opp_rating not in (None, "") else 0
+
         if existing_entry is not None:
             if stats_update:
                 existing_entry.update(stats_update)
                 if has_runs and not already_settled:
                     existing_entry["won"] = won
+            if param_opp_rating > 0 and not already_settled:
+                existing_entry["opp_rating"] = param_opp_rating
             if files:
                 existing_entry["attachments"] = sorted(set(existing_entry.get("attachments", [])) | set(files.keys()))
             entry = existing_entry
@@ -1588,6 +1609,9 @@ class LocalProfile:
                 "remote_player_id": (pending_entry or {}).get("remote_player_id", 0),
                 "remote_team_id": (pending_entry or {}).get("remote_team_id", 0),
                 "stadium": (pending_entry or {}).get("stadium", ""),
+                "is_cpu_game": bool((pending_entry or {}).get("is_cpu_game", False)),
+                "cpu_team": (pending_entry or {}).get("cpu_team", xml_text(params.get("cpu_team", ""), 64)),
+                "opp_rating": param_opp_rating or int((pending_entry or {}).get("opp_rating", 0) or 0),
                 "my_runs": 1 if won else 0,
                 "opp_runs": 0 if won else 1,
                 "my_hits": 0,
@@ -1606,7 +1630,32 @@ class LocalProfile:
             games.append(entry)
 
         if settle and not already_settled:
-            won_final = bool(entry.get("won", won))
+            cur_rating = int(self.data.get("rating", 1500))
+            if friendly_quit:
+                entry["friendly_quit"] = True
+                entry["won"] = None
+                entry["reward_stubs"] = 0
+                entry["rating_init"] = cur_rating
+                entry["rating_change"] = 0
+                entry["rating_end"] = cur_rating
+                if entry.get("opp_rating"):
+                    opp_r = int(entry["opp_rating"])
+                    entry["opp_rating_init"] = opp_r
+                    entry["opp_rating_change"] = 0
+                    entry["opp_rating_end"] = opp_r
+                entry["settled"] = True
+                if pending_entry is not None:
+                    pending_entry["settled"] = True
+                self.save()
+                return entry
+
+            if force_loss:
+                won_final = False
+                entry["won"] = False
+                entry["forfeit"] = True
+            else:
+                won_final = bool(entry.get("won", won))
+
             reward = 250 if won_final else 100
             if won_final:
                 self.data["wins"] = int(self.data.get("wins", 0)) + 1
@@ -1630,6 +1679,27 @@ class LocalProfile:
                     ("p_hr_allowed", "stats[opp_b_hr]"),
                 ):
                     ts[key] = int(ts.get(key, 0)) + bounded_int(params.get(param), 0, minimum=0)
+
+            # Original MLB 15 DD rules: only ranked Head-to-Head games change Elo rating.
+            # Play vs CPU and Extra Innings (CPU-controlled user squads) leave rating unchanged.
+            if _is_rated_h2h_game(self, entry, params):
+                opp_before = int(entry.get("opp_rating") or 1500)
+                raw_delta = _compute_elo_delta(cur_rating, opp_before, won_final)
+                my_after = max(0, cur_rating + raw_delta)
+                actual_delta = my_after - cur_rating
+                opp_after = max(0, opp_before - actual_delta)
+                self.data["rating"] = my_after
+                entry["rating_init"] = cur_rating
+                entry["rating_change"] = actual_delta
+                entry["rating_end"] = my_after
+                entry["opp_rating_init"] = opp_before
+                entry["opp_rating_change"] = opp_after - opp_before
+                entry["opp_rating_end"] = opp_after
+            else:
+                entry["rating_init"] = cur_rating
+                entry["rating_change"] = 0
+                entry["rating_end"] = cur_rating
+
             entry["reward_stubs"] = reward
             entry["settled"] = True
             if pending_entry is not None:
@@ -1642,6 +1712,55 @@ class LocalProfile:
 # ---------------------------------------------------------------------------
 # XML serialization helpers
 # ---------------------------------------------------------------------------
+
+DEFAULT_ELO_K = 32
+_AI_GAME_TYPE_TOKENS = ("XI", "EXTRA", "CPU")
+_UNRANKED_GAME_TYPE_TOKENS = ("FRIENDLY", "EXHIBITION", "CASUAL", "CUSTOM", "PRACTICE")
+
+
+def _compute_elo_delta(player_rating, opp_rating, won, k_factor=DEFAULT_ELO_K):
+    """Standard Elo delta used for ranked Head-to-Head Diamond Dynasty games."""
+    expected = 1.0 / (1.0 + 10.0 ** ((float(opp_rating) - float(player_rating)) / 400.0))
+    score = 1.0 if won else 0.0
+    return int(round(k_factor * (score - expected)))
+
+
+def _is_ai_game(profile, entry, params=None):
+    """Return True for Play vs. CPU or Extra Innings (CPU-controlled squad) games."""
+    entry = entry or {}
+    params = params or {}
+    if entry.get("is_cpu_game"):
+        return True
+    game_type = str(entry.get("game_type") or params.get("game[game_type]") or "ARENA").upper()
+    if any(tok in game_type for tok in _AI_GAME_TYPE_TOKENS):
+        return True
+    cpu_team = entry.get("cpu_team")
+    if cpu_team not in (None, "") or params.get("cpu_team") not in (None, ""):
+        return True
+    remote_pid = bounded_int(entry.get("remote_player_id", params.get("game[remote_player_id]", 0)), 0)
+    remote_tid = bounded_int(entry.get("remote_team_id", params.get("game[remote_team_id]", 0)), 0)
+    host_pid = bounded_int(entry.get("host_player_id", params.get("game[host_player_id]", profile.player_id)), profile.player_id)
+    if remote_pid in XI_CPU_TEAM_BY_ID or remote_tid in XI_CPU_TEAM_BY_ID or host_pid in XI_CPU_TEAM_BY_ID:
+        return True
+    opp_pid = remote_pid if host_pid == profile.player_id else host_pid
+    if opp_pid <= 0 or opp_pid == profile.player_id:
+        return True
+    return False
+
+
+def _is_rated_h2h_game(profile, entry, params=None):
+    """Return True only for ranked Head-to-Head human-vs-human matches."""
+    entry = entry or {}
+    params = params or {}
+    if entry.get("friendly_quit"):
+        return False
+    if _is_ai_game(profile, entry, params):
+        return False
+    game_type = str(entry.get("game_type") or params.get("game[game_type]") or "ARENA").upper()
+    if any(tok in game_type for tok in _UNRANKED_GAME_TYPE_TOKENS):
+        return False
+    return True
+
 
 def _rating_to_tier(rating):
     r = int(rating or 0)
@@ -3302,24 +3421,45 @@ def _game_summary_xml(profile, game_entry=None):
         "stat3_name": "", "stat3_val": "",
         "stat4_name": "", "stat4_val": "",
     }
+    my_rating_init = int(g.get("rating_init", home_rating if player_is_home else away_rating))
+    my_rating_change = int(g.get("rating_change", 0))
+    my_rating_end = int(g.get("rating_end", my_rating_init + my_rating_change))
+
+    default_opp_rating = away_rating if player_is_home else home_rating
+    if "opp_rating_init" in g:
+        opp_rating_init = int(g.get("opp_rating_init", default_opp_rating))
+        opp_rating_change = int(g.get("opp_rating_change", 0))
+        opp_rating_end = int(g.get("opp_rating_end", opp_rating_init + opp_rating_change))
+    else:
+        opp_rating_init = default_opp_rating
+        opp_rating_change = 0
+        opp_rating_end = default_opp_rating
+
+    if player_is_home:
+        home_rating_init, home_rating_change, home_rating_end = my_rating_init, my_rating_change, my_rating_end
+        away_rating_init, away_rating_change, away_rating_end = opp_rating_init, opp_rating_change, opp_rating_end
+    else:
+        away_rating_init, away_rating_change, away_rating_end = my_rating_init, my_rating_change, my_rating_end
+        home_rating_init, home_rating_change, home_rating_end = opp_rating_init, opp_rating_change, opp_rating_end
+
     summary_children = (
         elem("home_team", {
             "id": home_id,
             "name": home_name,
             "location": home_loc,
             "owner_name": home_owner,
-            "rating_init": home_rating,
-            "rating_change": 0,
-            "rating_end": home_rating,
+            "rating_init": home_rating_init,
+            "rating_change": home_rating_change,
+            "rating_end": home_rating_end,
         })
         + elem("away_team", {
             "id": away_id,
             "name": away_name,
             "location": away_loc,
             "owner_name": away_owner,
-            "rating_init": away_rating,
-            "rating_change": 0,
-            "rating_end": away_rating,
+            "rating_init": away_rating_init,
+            "rating_change": away_rating_change,
+            "rating_end": away_rating_end,
         })
         + linescore
         + elem("winning_pitcher", {"id": 0, "first_name": g.get("win_p_name", ""), "last_name": "", "team_id": 0, **empty_stats})
@@ -3327,11 +3467,12 @@ def _game_summary_xml(profile, game_entry=None):
         + elem("potg", {"id": 0, "first_name": "", "last_name": "", "team_id": 0, **empty_stats})
     )
 
+    winning_team_name = "" if g.get("friendly_quit") else (home_name if home_won else away_name)
     return elem("arena_game_summary", {
         "id": int(g.get("id", 0)),
         "game_type": g.get("game_type", "ARENA"),
         "inning": innings,
-        "winning_team": home_name if home_won else away_name,
+        "winning_team": winning_team_name,
         "date": g.get("timestamp", _now_iso()),
         "away_primary_hue": away_h,
         "away_primary_saturation": away_s,
@@ -4270,6 +4411,442 @@ def patches_xml(profile):
 
 
 # ---------------------------------------------------------------------------
+# Game Log & Box Score (game_log.create / game_log.view)
+# Exact XML schema verified from BCUS00236 func_001C9E30 / func_001CAF60.
+# ---------------------------------------------------------------------------
+
+def _parse_lenient_json_objects(raw_text):
+    """Parse single JSON object, JSON array, or concatenated {...}{...} payloads."""
+    if not raw_text:
+        return []
+    text = str(raw_text).strip()
+    if not text:
+        return []
+    # MLB 15's C sprintf builder can leave trailing commas or leading-dot floats.
+    text = re.sub(r",\s*([\]}])", r"\1", text)
+    text = re.sub(r":\s*\.(\d+)", r":0.\1", text)
+    decoder = json.JSONDecoder()
+    items = []
+    idx = 0
+    n = len(text)
+    while idx < n:
+        while idx < n and text[idx] in " \t\r\n,":
+            idx += 1
+        if idx >= n:
+            break
+        try:
+            obj, end_idx = decoder.raw_decode(text, idx)
+        except json.JSONDecodeError:
+            # Try skipping stray bracket or character up to next object/array start.
+            next_brace = text.find("{", idx + 1)
+            next_brack = text.find("[", idx + 1)
+            candidates = [c for c in (next_brace, next_brack) if c >= 0]
+            if not candidates:
+                break
+            idx = min(candidates)
+            continue
+        if isinstance(obj, list):
+            items.extend(obj)
+        else:
+            items.append(obj)
+        idx = end_idx
+    return items
+
+
+def _extract_param_or_file_text(params, files, key, limit=65536):
+    if key in params and params[key] is not None:
+        return xml_text(params[key], limit)
+    if files and key in files:
+        raw = files[key].get("data", b"")
+        if isinstance(raw, bytes):
+            raw = raw.decode("utf-8", errors="replace")
+        return xml_text(raw, limit)
+    return ""
+
+
+def _save_game_log(profile, params, files=None):
+    params = params or {}
+    files = files or {}
+    games = profile.data.get("games", [])
+    gid = bounded_int(params.get("game_id", params.get("id", 0)), 0)
+    match = next((g for g in games if g.get("id") == gid), None) if gid else (games[-1] if games else None)
+    if not gid and match is not None:
+        gid = int(match.get("id", 0))
+    if not gid:
+        gid = int(profile.data.get("next_game_id", 100001)) - 1
+    if gid <= 0:
+        gid = 1
+
+    log_data = _extract_param_or_file_text(params, files, "log_data", limit=65536)
+    boxscore_raw = _extract_param_or_file_text(params, files, "boxscore", limit=262144)
+    stadium_id = params.get("stadium_id")
+
+    entry = {
+        "game_id": gid,
+        "log_data": log_data,
+        "boxscore_raw": boxscore_raw,
+        "timestamp": _now_iso(),
+    }
+    if stadium_id not in (None, ""):
+        entry["stadium_id"] = bounded_int(stadium_id, 0)
+
+    logs = profile.data.setdefault("game_logs", {})
+    logs[str(gid)] = entry
+    if match is not None:
+        if log_data:
+            match["has_game_log"] = True
+        if boxscore_raw:
+            match["has_boxscore"] = True
+    profile.save()
+    return gid
+
+
+def _distribute_innings(total, num_innings, active_innings):
+    arr = [0] * num_innings
+    total = max(0, int(total or 0))
+    span = max(1, min(active_innings, num_innings))
+    for i in range(total):
+        arr[i % span] += 1
+    return arr
+
+
+def _safe_float(val, default=0.0):
+    try:
+        return float(str(val).strip())
+    except (TypeError, ValueError):
+        return default
+
+
+def _fmt_avg_float(val, h=0, ab=0):
+    if val not in (None, ""):
+        return f"{_safe_float(val):.3f}"
+    return f"{(h / ab):.3f}" if ab > 0 else ".000"
+
+
+def _fmt_era_float(val, er=0, ip=0.0):
+    if val not in (None, ""):
+        return f"{_safe_float(val):.2f}"
+    outs = int(round(ip)) * 3 + int(round((ip - int(ip)) * 10))
+    if outs <= 0:
+        return "0.00"
+    return f"{(er * 27.0 / outs):.2f}"
+
+
+def _fmt_ip_float(val):
+    if val in (None, ""):
+        return "0.0"
+    return f"{_safe_float(val):.1f}"
+
+
+def _serialize_boxscore_team_xml(
+    team_dict,
+    fallback_name,
+    fallback_id,
+    fallback_r_list,
+    fallback_h_list,
+    fallback_e_list,
+    fallback_pitchers=None,
+):
+    td = team_dict if isinstance(team_dict, dict) else {}
+    t_name = str(td.get("team_name") or fallback_name or "Team")
+    t_id = bounded_int(td.get("team_id", fallback_id), fallback_id)
+
+    # Linescore attributes (box_r / box_h / box_e are comma-separated per-inning lists).
+    ls = td.get("linescore") if isinstance(td.get("linescore"), dict) else {}
+    box_r = td.get("box_r") or ls.get("box_r")
+    box_h = td.get("box_h") or ls.get("box_h")
+    box_e = td.get("box_e") or ls.get("box_e")
+    if isinstance(box_r, list):
+        box_r = ",".join(str(bounded_int(x, 0, minimum=0)) for x in box_r)
+    if isinstance(box_h, list):
+        box_h = ",".join(str(bounded_int(x, 0, minimum=0)) for x in box_h)
+    if isinstance(box_e, list):
+        box_e = ",".join(str(bounded_int(x, 0, minimum=0)) for x in box_e)
+    box_r_str = str(box_r) if box_r not in (None, "") else ",".join(str(x) for x in fallback_r_list)
+    box_h_str = str(box_h) if box_h not in (None, "") else ",".join(str(x) for x in fallback_h_list)
+    box_e_str = str(box_e) if box_e not in (None, "") else ",".join(str(x) for x in fallback_e_list)
+    linescore_xml = elem("linescore", {"box_r": box_r_str, "box_h": box_h_str, "box_e": box_e_str})
+
+    # Batting stats & totals.
+    raw_bat = td.get("batting_stats") if isinstance(td.get("batting_stats"), list) else []
+    bat_nodes = []
+    tot_ab = tot_r = tot_h = tot_rbi = tot_bb = tot_so = 0
+    for idx, b in enumerate(raw_bat):
+        if not isinstance(b, dict):
+            continue
+        ab = bounded_int(b.get("ab", 0), 0, minimum=0)
+        r = bounded_int(b.get("r", 0), 0, minimum=0)
+        h = bounded_int(b.get("h", 0), 0, minimum=0)
+        rbi = bounded_int(b.get("rbi", 0), 0, minimum=0)
+        bb = bounded_int(b.get("bb", 0), 0, minimum=0)
+        so = bounded_int(b.get("so", 0), 0, minimum=0)
+        tot_ab += ab
+        tot_r += r
+        tot_h += h
+        tot_rbi += rbi
+        tot_bb += bb
+        tot_so += so
+        bat_nodes.append(elem("batting_stat", {
+            "p_inx": bounded_int(b.get("p_inx", idx), idx),
+            "player_name": str(b.get("player_name", "")),
+            "ab": ab,
+            "r": r,
+            "h": h,
+            "rbi": rbi,
+            "bb": bb,
+            "so": so,
+            "avg": _fmt_avg_float(b.get("avg"), h, ab),
+        }))
+
+    bt = td.get("batting_totals") if isinstance(td.get("batting_totals"), dict) else {}
+    bt_ab = bounded_int(bt.get("ab", tot_ab), tot_ab, minimum=0)
+    bt_r = bounded_int(bt.get("r", tot_r if raw_bat else sum(fallback_r_list)), 0, minimum=0)
+    bt_h = bounded_int(bt.get("h", tot_h if raw_bat else sum(fallback_h_list)), 0, minimum=0)
+    bt_rbi = bounded_int(bt.get("rbi", tot_rbi), 0, minimum=0)
+    bt_bb = bounded_int(bt.get("bb", tot_bb), 0, minimum=0)
+    bt_so = bounded_int(bt.get("so", tot_so), 0, minimum=0)
+    batting_totals_xml = elem("batting_totals", {
+        "p_inx": bounded_int(bt.get("p_inx", 0), 0),
+        "player_name": str(bt.get("player_name") or "Totals"),
+        "ab": bt_ab,
+        "r": bt_r,
+        "h": bt_h,
+        "rbi": bt_rbi,
+        "bb": bt_bb,
+        "so": bt_so,
+    })
+
+    # Pitching stats & totals.
+    raw_pit = td.get("pitching_stats") if isinstance(td.get("pitching_stats"), list) else []
+    if not raw_pit and fallback_pitchers:
+        raw_pit = fallback_pitchers
+    pit_nodes = []
+    tot_ip = 0.0
+    tot_pr = tot_ph = tot_er = tot_pbb = tot_pso = 0
+    tot_outs = 0
+    for idx, p in enumerate(raw_pit):
+        if not isinstance(p, dict):
+            continue
+        ip_val = _safe_float(p.get("ip", 0.0))
+        whole = int(ip_val)
+        frac = int(round((ip_val - whole) * 10))
+        tot_outs += whole * 3 + min(2, max(0, frac))
+        pr = bounded_int(p.get("r", 0), 0, minimum=0)
+        ph = bounded_int(p.get("h", 0), 0, minimum=0)
+        er = bounded_int(p.get("er", 0), 0, minimum=0)
+        pbb = bounded_int(p.get("bb", 0), 0, minimum=0)
+        pso = bounded_int(p.get("so", 0), 0, minimum=0)
+        tot_pr += pr
+        tot_ph += ph
+        tot_er += er
+        tot_pbb += pbb
+        tot_pso += pso
+        pit_nodes.append(elem("pitching_stat", {
+            "p_inx": bounded_int(p.get("p_inx", p.get("p_idx", idx)), idx),
+            "player_name": str(p.get("player_name", "")),
+            "ip": _fmt_ip_float(ip_val),
+            "r": pr,
+            "h": ph,
+            "er": er,
+            "bb": pbb,
+            "so": pso,
+            "era": _fmt_era_float(p.get("era"), er, ip_val),
+        }))
+    tot_ip = float(f"{tot_outs // 3}.{tot_outs % 3}") if tot_outs > 0 else 0.0
+
+    pt = td.get("pitching_totals") if isinstance(td.get("pitching_totals"), dict) else {}
+    pitching_totals_xml = elem("pitching_totals", {
+        "p_inx": bounded_int(pt.get("p_inx", 0), 0),
+        "player_name": str(pt.get("player_name") or "Totals"),
+        "ip": _fmt_ip_float(pt.get("ip", tot_ip)),
+        "r": bounded_int(pt.get("r", tot_pr), 0, minimum=0),
+        "h": bounded_int(pt.get("h", tot_ph), 0, minimum=0),
+        "er": bounded_int(pt.get("er", tot_er), 0, minimum=0),
+        "bb": bounded_int(pt.get("bb", tot_pbb), 0, minimum=0),
+        "so": bounded_int(pt.get("so", tot_pso), 0, minimum=0),
+    })
+
+    # Pinch hitters, pinch runners, highlights.
+    ph_nodes = []
+    for entry in (td.get("pinch_hitters") or []):
+        text = entry.get("pinch_hitter", "") if isinstance(entry, dict) else str(entry)
+        if text:
+            ph_nodes.append(elem("pinch_hitter", {"pinch_hitter": text}))
+    pr_nodes = []
+    for entry in (td.get("pinch_runners") or []):
+        text = entry.get("pinch_runner", "") if isinstance(entry, dict) else str(entry)
+        if text:
+            pr_nodes.append(elem("pinch_runner", {"pinch_runner": text}))
+    hl_nodes = []
+    for entry in (td.get("highlights") or []):
+        if isinstance(entry, dict):
+            hl_nodes.append(elem("highlight", {
+                "highlight": str(entry.get("highlight", "")),
+                "players": str(entry.get("players", "")),
+            }))
+
+    inner = (
+        linescore_xml
+        + batting_totals_xml
+        + pitching_totals_xml
+        + elem("batting_stats", children="".join(bat_nodes))
+        + elem("pitching_stats", children="".join(pit_nodes))
+        + elem("pinch_hitters", children="".join(ph_nodes))
+        + elem("pinch_runners", children="".join(pr_nodes))
+        + elem("highlights", children="".join(hl_nodes))
+    )
+    return elem("team", {"team_name": t_name, "team_id": t_id}, inner)
+
+
+def _attr_raw_newlines(val, limit=65536):
+    """Quote an XML attribute value while encoding newlines as &#10; for preservation."""
+    text = xml_text(val, limit).replace("\r\n", "\n").replace("\r", "\n")
+    quoted = quoteattr(text)
+    return quoted.replace("\n", "&#10;")
+
+
+def _build_game_log_view_xml(profile, gid=0):
+    games = profile.data.get("games", [])
+    match = next((g for g in games if g.get("id") == gid), None) if gid else (games[-1] if games else None)
+    resolved_gid = int((match or {}).get("id", gid or 0))
+    saved_logs = profile.data.get("game_logs", {}) or {}
+    saved = saved_logs.get(str(resolved_gid)) or (saved_logs.get(str(gid)) if gid else None) or {}
+
+    home_id, away_id = _resolve_summary_team_ids(profile, match or {})
+    player_is_home = (home_id == profile.player_id) or (away_id != profile.player_id)
+    home_name, _hl, _ho, _hr, _hc = _resolve_team_summary_meta(profile, home_id)
+    away_name, _al, _ao, _ar, _ac = _resolve_team_summary_meta(profile, away_id)
+
+    g = match or {}
+    innings = max(1, int(g.get("innings", 9) or 9))
+    num_innings = max(9, innings)
+    my_r = int(g.get("my_runs", 0) or 0)
+    opp_r = int(g.get("opp_runs", 0) or 0)
+    my_h = int(g.get("my_hits", 0) or 0)
+    opp_h = int(g.get("opp_hits", 0) or 0)
+    my_e = int(g.get("my_errors", 0) or 0)
+    opp_e = int(g.get("opp_errors", 0) or 0)
+    if player_is_home:
+        home_r, away_r = my_r, opp_r
+        home_h, away_h = my_h, opp_h
+        home_e, away_e = my_e, opp_e
+    else:
+        away_r, home_r = my_r, opp_r
+        away_h, home_h = my_h, opp_h
+        away_e, home_e = my_e, opp_e
+
+    away_r_list = _distribute_innings(away_r, num_innings, innings)
+    home_r_list = _distribute_innings(home_r, num_innings, innings)
+    away_h_list = _distribute_innings(away_h, num_innings, innings)
+    home_h_list = _distribute_innings(home_h, num_innings, innings)
+    away_e_list = _distribute_innings(away_e, num_innings, innings)
+    home_e_list = _distribute_innings(home_e, num_innings, innings)
+
+    if "home_won" in g and str(g["home_won"]).strip() != "":
+        home_won = str(g["home_won"]).strip().lower() in ("true", "1")
+    else:
+        home_won = bool(g.get("won", True)) if player_is_home else (not bool(g.get("won", True)))
+
+    log_data = str(saved.get("log_data") or "").strip()
+    if not log_data:
+        win_p = str(g.get("win_p_name") or "").strip()
+        lose_p = str(g.get("lose_p_name") or "").strip()
+        save_p = str(g.get("save_p_name") or "").strip()
+        lines = [
+            f"Final ({innings} inn): {away_name} {away_r}, {home_name} {home_r}",
+            f"{away_name}: {away_r} R, {away_h} H, {away_e} E",
+            f"{home_name}: {home_r} R, {home_h} H, {home_e} E",
+        ]
+        pitcher_parts = []
+        if win_p:
+            pitcher_parts.append(f"W: {win_p}")
+        if lose_p:
+            pitcher_parts.append(f"L: {lose_p}")
+        if save_p:
+            pitcher_parts.append(f"SV: {save_p}")
+        if pitcher_parts:
+            lines.append("  ".join(pitcher_parts))
+        log_data = "\n".join(lines)
+
+    boxscore_raw = str(saved.get("boxscore_raw") or "").strip()
+    boxscore_xml = ""
+    if boxscore_raw.startswith("<"):
+        try:
+            root = ET.fromstring(boxscore_raw)
+            box_el = root if root.tag == "boxscore" else root.find(".//boxscore")
+            if box_el is not None and len(box_el.findall("./team")) >= 2:
+                boxscore_xml = ET.tostring(box_el, encoding="unicode")
+        except ET.ParseError:
+            boxscore_xml = ""
+
+    if not boxscore_xml:
+        teams_parsed = []
+        linescore_obj = None
+        if boxscore_raw:
+            for obj in _parse_lenient_json_objects(boxscore_raw):
+                if not isinstance(obj, dict):
+                    continue
+                if "innings" in obj and isinstance(obj["innings"], list):
+                    linescore_obj = obj
+                elif "team" in obj and isinstance(obj["team"], dict):
+                    teams_parsed.append(obj["team"])
+                elif "teams" in obj and isinstance(obj["teams"], list):
+                    for t in obj["teams"]:
+                        if isinstance(t, dict):
+                            teams_parsed.append(t.get("team", t) if isinstance(t.get("team"), dict) else t)
+                elif "batting_stats" in obj or "pitching_stats" in obj:
+                    teams_parsed.append(obj)
+
+        if linescore_obj and isinstance(linescore_obj.get("innings"), list):
+            inns = linescore_obj["innings"]
+            if inns:
+                away_r_list = [bounded_int(x.get("away", 0), 0, minimum=0) for x in inns if isinstance(x, dict)]
+                home_r_list = [bounded_int(x.get("home", 0), 0, minimum=0) for x in inns if isinstance(x, dict)]
+                if len(away_r_list) < 9:
+                    away_r_list.extend([0] * (9 - len(away_r_list)))
+                if len(home_r_list) < 9:
+                    home_r_list.extend([0] * (9 - len(home_r_list)))
+                ls_a = linescore_obj.get("away") if isinstance(linescore_obj.get("away"), dict) else {}
+                ls_h = linescore_obj.get("home") if isinstance(linescore_obj.get("home"), dict) else {}
+                if "hits" in ls_a:
+                    away_h_list = _distribute_innings(ls_a["hits"], len(away_r_list), len(inns))
+                if "errors" in ls_a:
+                    away_e_list = _distribute_innings(ls_a["errors"], len(away_r_list), len(inns))
+                if "hits" in ls_h:
+                    home_h_list = _distribute_innings(ls_h["hits"], len(home_r_list), len(inns))
+                if "errors" in ls_h:
+                    home_e_list = _distribute_innings(ls_h["errors"], len(home_r_list), len(inns))
+
+        win_p = str(g.get("win_p_name") or "").strip()
+        lose_p = str(g.get("lose_p_name") or "").strip()
+        away_fb_pitchers = []
+        home_fb_pitchers = []
+        if win_p:
+            target = home_fb_pitchers if home_won else away_fb_pitchers
+            target.append({"p_inx": 0, "player_name": win_p, "ip": float(innings), "r": home_r if home_won else away_r, "h": home_h if home_won else away_h, "er": 0, "bb": 0, "so": 0})
+        if lose_p:
+            target = away_fb_pitchers if home_won else home_fb_pitchers
+            target.append({"p_inx": 0, "player_name": lose_p, "ip": float(innings), "r": away_r if home_won else home_r, "h": away_h if home_won else home_h, "er": 0, "bb": 0, "so": 0})
+
+        away_dict = teams_parsed[0] if len(teams_parsed) >= 1 else {}
+        home_dict = teams_parsed[1] if len(teams_parsed) >= 2 else {}
+        if len(teams_parsed) >= 2:
+            t0_id = bounded_int(teams_parsed[0].get("team_id", -1), -1)
+            t1_id = bounded_int(teams_parsed[1].get("team_id", -1), -1)
+            if t0_id == home_id and t1_id != home_id:
+                away_dict, home_dict = teams_parsed[1], teams_parsed[0]
+        away_team_xml = _serialize_boxscore_team_xml(
+            away_dict, away_name, away_id, away_r_list, away_h_list, away_e_list, away_fb_pitchers
+        )
+        home_team_xml = _serialize_boxscore_team_xml(
+            home_dict, home_name, home_id, home_r_list, home_h_list, home_e_list, home_fb_pitchers
+        )
+        boxscore_xml = elem("boxscore", children=away_team_xml + home_team_xml)
+
+    return f'<game_log game_id="{resolved_gid}" log_data={_attr_raw_newlines(log_data)}>{boxscore_xml}</game_log>'
+
+
+# ---------------------------------------------------------------------------
 # Game History (game_archive.history)
 # ---------------------------------------------------------------------------
 
@@ -4324,7 +4901,7 @@ def game_history_xml(profile, params=None):
             "game_type": str(g.get("game_type", "ARENA")),
             "date": ts_str,
             "display_date": ts_str[:10],
-            "is_ai_game": "true",
+            "is_ai_game": "true" if _is_ai_game(profile, g) else "false",
             "home_player_id": home_id,
             "away_player_id": away_id,
             "home_username": home_owner,
@@ -4753,7 +5330,7 @@ def handle_dd_route(route, profile, params, files, catalog_items=None, roster_pl
         return elem("items", {"count": 0, "stubs": profile.stubs, "tickets": profile.tickets})
 
     if route in ("game_player.create_game_and_join_server", "game_player.create_game_and_join_server_cpu"):
-        game_id = profile.create_game(params)
+        game_id = profile.create_game(params, is_cpu_game=(route == "game_player.create_game_and_join_server_cpu"))
         return elem("game", {
             "id": game_id,
             "game_id": game_id,
@@ -4763,12 +5340,40 @@ def handle_dd_route(route, profile, params, files, catalog_items=None, roster_pl
             "server_port": 0,
         })
 
+    if route in ("game_player.friendly_quit", "game_player.friendly_quit_on"):
+        entry = profile.record_game(params, files, settle=True, friendly_quit=True)
+        return elem("game", {
+            "id": entry["id"],
+            "status": "cancelled",
+            "reward_stubs": 0,
+            "stubs": profile.stubs,
+            "rating": int(profile.data.get("rating", 1500)),
+            "rating_change": 0,
+            "wins": profile.data.get("wins", 0),
+            "losses": profile.data.get("losses", 0),
+        })
+
+    if route in ("game_player.quit", "game_player.forfeit", "game_player.forfeit_on", "game_player.disconnect_on"):
+        entry = profile.record_game(params, files, settle=True, force_loss=True)
+        return elem("game", {
+            "id": entry["id"],
+            "status": "forfeit",
+            "reward_stubs": entry["reward_stubs"],
+            "stubs": profile.stubs,
+            "rating": int(profile.data.get("rating", 1500)),
+            "rating_change": int(entry.get("rating_change", 0)),
+            "wins": profile.data.get("wins", 0),
+            "losses": profile.data.get("losses", 0),
+        })
+
     if route in ("game_player.finish", "game_player.post_stats"):
         entry = profile.record_game(params, files, settle=True)
         return elem("game", {
             "id": entry["id"],
             "reward_stubs": entry["reward_stubs"],
             "stubs": profile.stubs,
+            "rating": int(profile.data.get("rating", 1500)),
+            "rating_change": int(entry.get("rating_change", 0)),
             "wins": profile.data.get("wins", 0),
             "losses": profile.data.get("losses", 0),
         })
@@ -4801,11 +5406,30 @@ def handle_dd_route(route, profile, params, files, catalog_items=None, roster_pl
         gid = bounded_int(params.get("id", params.get("game_id", 0)), 0)
         games = profile.data.get("games", [])
         match = next((g for g in games if g.get("id") == gid), None) if gid else (games[-1] if games else None)
-        home_id, away_id = _resolve_summary_team_ids(profile, match or {})
+        g = match or {}
+        home_id, away_id = _resolve_summary_team_ids(profile, g)
+        home_name, home_loc, home_owner, _hr, _hc = _resolve_team_summary_meta(profile, home_id)
+        away_name, away_loc, away_owner, _ar, _ac = _resolve_team_summary_meta(profile, away_id)
+        player_is_home = (home_id == profile.player_id) or (away_id != profile.player_id)
+        my_r, opp_r = int(g.get("my_runs", 0) or 0), int(g.get("opp_runs", 0) or 0)
+        my_h, opp_h = int(g.get("my_hits", 0) or 0), int(g.get("opp_hits", 0) or 0)
+        my_e, opp_e = int(g.get("my_errors", 0) or 0), int(g.get("opp_errors", 0) or 0)
+        home_r, away_r = (my_r, opp_r) if player_is_home else (opp_r, my_r)
+        home_h, away_h = (my_h, opp_h) if player_is_home else (opp_h, my_h)
+        home_e, away_e = (my_e, opp_e) if player_is_home else (opp_e, my_e)
         return elem(
             "arena_game_details",
-            {"id": int((match or {}).get("id", gid))},
-            elem("home_team", {"id": home_id}) + elem("away_team", {"id": away_id}),
+            {"id": int(g.get("id", gid))},
+            elem("home_team", {"id": home_id, "name": home_name, "location": home_loc, "owner_name": home_owner})
+            + elem("away_team", {"id": away_id, "name": away_name, "location": away_loc, "owner_name": away_owner})
+            + elem("linescore", {
+                "away_runs": away_r,
+                "away_hits": away_h,
+                "away_errors": away_e,
+                "home_runs": home_r,
+                "home_hits": home_h,
+                "home_errors": home_e,
+            }),
         )
 
     if route.startswith("game_player.") or route.startswith("arena_game."):
@@ -4814,7 +5438,15 @@ def handle_dd_route(route, profile, params, files, catalog_items=None, roster_pl
     if route == "game_archive.history":
         return game_history_xml(profile, params)
 
-    if route in ("game_log.create", "game_log.view", "game_status.create"):
+    if route == "game_log.create":
+        gid = _save_game_log(profile, params, files)
+        return elem("game_log", {"game_id": gid, "status": "ok"})
+
+    if route == "game_log.view":
+        gid = bounded_int(params.get("game_id", params.get("id", 0)), 0)
+        return _build_game_log_view_xml(profile, gid)
+
+    if route == "game_status.create":
         return elem("game_log", {"status": "ok"})
 
     if route == "game.vcount":
