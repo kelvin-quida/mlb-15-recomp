@@ -14,12 +14,14 @@ import os
 import random
 import re
 import struct
+import time
 import uuid
 import xml.etree.ElementTree as ET
 from xml.sax.saxutils import quoteattr
 import zlib
 from pathlib import Path
 
+from rosters import MLB15_TEAM_LEGENDS
 from xml_proto import bounded_int, elem, xml_text
 
 PROFILE_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
@@ -526,6 +528,11 @@ def load_catalog_items(content_dir=None):
             "brand_id": _safe_int_attr(node.attrib.get("brand_id", "-1"), -1),
             "special_id": _safe_int_attr(node.attrib.get("special_id", "-1"), -1),
             "stadium_id": _safe_int_attr(node.attrib.get("stadium_id", "-1"), -1),
+            "stadium_type_id": _safe_int_attr(node.attrib.get("stadium_type_id", "-1"), -1),
+            "built": node.attrib.get("built", ""),
+            "capacity": _safe_int_attr(node.attrib.get("capacity", "0"), 0),
+            "elevation": _safe_int_attr(node.attrib.get("elevation", "0"), 0),
+            "grass_id": _safe_int_attr(node.attrib.get("grass_id", "1"), 1),
             "style_name": node.attrib.get("style_name", ""),
             "is_official": node.attrib.get("is_official", "False"),
             "bonus_ids": node.attrib.get("bonus_ids", ""),
@@ -1964,6 +1971,9 @@ class LocalProfile:
                 won_final = bool(entry.get("won", won))
 
             reward = 250 if won_final else 100
+            claimed_cols = len(self.data.get("collections_claimed", []) or [])
+            if claimed_cols > 0:
+                reward = int(round(reward * (1.0 + 0.05 * claimed_cols)))
             if won_final:
                 self.data["wins"] = int(self.data.get("wins", 0)) + 1
             else:
@@ -5233,7 +5243,87 @@ def _find_market_entry(item_id, catalog_items=None, roster_players=None):
     return None
 
 
+def _market_order_fill_delay(price, buy_now, sell_now, is_sell):
+    price = max(1, int(price))
+    buy_now = max(1, int(buy_now))
+    sell_now = max(1, int(sell_now))
+    if not is_sell:
+        if price >= buy_now:
+            return 10
+        if price >= sell_now:
+            return 30
+        if price >= max(1, int(sell_now * 0.70)):
+            return 90
+        return 300
+    if price <= sell_now:
+        return 10
+    if price <= buy_now:
+        return 30
+    if price <= max(1, int(round(buy_now * 1.30))):
+        return 90
+    return 300
+
+
+def _order_created_epoch(order):
+    raw_ep = order.get("created_epoch")
+    if raw_ep is not None:
+        try:
+            return float(raw_ep)
+        except (TypeError, ValueError):
+            pass
+    ts = str(order.get("timestamp") or "").strip()
+    if ts:
+        try:
+            dt = datetime.datetime.fromisoformat(ts.replace("Z", "+00:00"))
+            return dt.timestamp()
+        except ValueError:
+            pass
+    return 0.0
+
+
+def _settle_due_market_orders(profile, catalog_items=None, roster_players=None, now=None):
+    orders = profile.data.get("market_orders") or []
+    if not orders:
+        return 0
+    now_ts = time.time() if now is None else float(now)
+    remaining = []
+    settled_count = 0
+    for order in orders:
+        created_ep = _order_created_epoch(order)
+        fill_after = float(order.get("fill_after_sec", 30))
+        if (now_ts - created_ep) < fill_after:
+            remaining.append(order)
+            continue
+        qty = max(1, int(order.get("quantity", 1)))
+        is_sell = int(order.get("is_sell", 0)) == 1
+        if is_sell:
+            unit_payout = int(order.get("payout", max(1, int(round(int(order.get("price", 0)) * 0.90)))))
+            profile.data.setdefault("wallet", {"stubs": DEFAULT_STUBS, "tickets": DEFAULT_TICKETS})
+            profile.data["wallet"]["stubs"] = profile.stubs + unit_payout * qty
+        else:
+            entry = _find_market_entry(order.get("item_id", order.get("listing_id", 0)), catalog_items, roster_players)
+            if entry is not None:
+                for _ in range(qty):
+                    _grant_market_item(profile, entry)
+        ts_now = _now_iso()
+        comp = {
+            **order,
+            "status": "completed",
+            "is_instant": 0,
+            "filled_at": ts_now,
+            "timestamp": ts_now,
+        }
+        profile.data.setdefault("market_completed", []).append(comp)
+        profile.data["market_has_new_completed"] = True
+        settled_count += 1
+    if settled_count:
+        profile.data["market_orders"] = remaining
+        profile.save()
+    return settled_count
+
+
 def marketplace_view_xml(profile, params, catalog_items=None, roster_players=None):
+    _settle_due_market_orders(profile, catalog_items=catalog_items, roster_players=roster_players)
     params = params or {}
     rarity_map = {"COMMON": 0, "BRONZE": 1, "SILVER": 2, "GOLD": 3, "DIAMOND": 4, "LEGEND": 5}
     valid_main = {k for _, k in _MARKET_MAIN_FILTERS}
@@ -5296,7 +5386,9 @@ def marketplace_view_xml(profile, params, catalog_items=None, roster_players=Non
     )
 
 
-def marketplace_listing_xml(params, catalog_items=None, roster_players=None):
+def marketplace_listing_xml(params, catalog_items=None, roster_players=None, profile=None):
+    if profile is not None:
+        _settle_due_market_orders(profile, catalog_items=catalog_items, roster_players=roster_players)
     lid = params.get("listing_id", params.get("id", params.get("item_id", 0)))
     entry = _find_market_entry(lid, catalog_items, roster_players)
     if entry is None:
@@ -5340,38 +5432,62 @@ def _grant_market_item(profile, entry):
             stored = copy.deepcopy(src)
             stored["quantity"] = 1
             owned[key] = stored
+        if tid == 1:
+            sid = _safe_int_attr(src.get("stadium_id", entry.get("stadium_id", -1)), -1)
+            if sid >= 0:
+                stadiums = profile.data.setdefault("stadiums", [1, 2, 3])
+                if sid not in stadiums:
+                    stadiums.append(sid)
 
 
-def _remove_market_item(profile, entry):
+def _available_market_item_qty(profile, entry):
+    tid = int(entry.get("type_id", 0))
+    key = str(entry["id"])
+    if tid == 0:
+        card = profile.data.get("inventory", {}).get(key)
+        if not card:
+            return 0
+        qty = int(card.get("quantity", 1))
+        if int(entry["id"]) in _in_squad_ids(profile):
+            return max(0, qty - 1)
+        return max(0, qty)
+    if tid == 4:
+        for p in profile.data.get("packs", []):
+            if int(p.get("id", 0)) == int(entry["id"]):
+                return max(0, int(p.get("quantity", 0)))
+        return 0
+    it = profile.data.get("items", {}).get(key)
+    if not it:
+        return 0
+    return max(0, int(it.get("quantity", 1)))
+
+
+def _remove_market_item(profile, entry, quantity=1):
+    qty_to_remove = max(1, int(quantity))
+    if _available_market_item_qty(profile, entry) < qty_to_remove:
+        return False
     tid = int(entry.get("type_id", 0))
     key = str(entry["id"])
     if tid == 0:
         inv = profile.data.get("inventory", {})
         card = inv.get(key)
-        if not card:
-            return False
-        qty = int(card.get("quantity", 1))
-        if qty > 1:
-            card["quantity"] = qty - 1
-            return True
-        # Prevent removing active squad card if only 1 copy
-        if int(entry["id"]) in _in_squad_ids(profile):
-            return False
-        inv.pop(key, None)
+        cur = int(card.get("quantity", 1))
+        if cur > qty_to_remove:
+            card["quantity"] = cur - qty_to_remove
+        else:
+            inv.pop(key, None)
         return True
     if tid == 4:
         for p in profile.data.get("packs", []):
-            if int(p.get("id", 0)) == int(entry["id"]) and int(p.get("quantity", 0)) > 0:
-                p["quantity"] = int(p.get("quantity", 0)) - 1
+            if int(p.get("id", 0)) == int(entry["id"]):
+                p["quantity"] = max(0, int(p.get("quantity", 0)) - qty_to_remove)
                 return True
         return False
     owned = profile.data.get("items", {})
     it = owned.get(key)
-    if not it:
-        return False
-    qty = int(it.get("quantity", 1))
-    if qty > 1:
-        it["quantity"] = qty - 1
+    cur = int(it.get("quantity", 1))
+    if cur > qty_to_remove:
+        it["quantity"] = cur - qty_to_remove
     else:
         owned.pop(key, None)
     return True
@@ -5391,12 +5507,12 @@ def marketplace_submit_order(profile, params, catalog_items=None, roster_players
     profile.data["next_order_id"] = oid + 1
 
     if is_sell:
-        if not _remove_market_item(profile, entry):
+        if not _remove_market_item(profile, entry, qty):
             return elem("order", {"id": 0, "error": "You do not own an available copy of this item."})
         payout = max(1, int(round(price * 0.90)))
         if is_instant:
             profile.data.setdefault("wallet", {"stubs": DEFAULT_STUBS, "tickets": DEFAULT_TICKETS})
-            profile.data["wallet"]["stubs"] = profile.stubs + payout
+            profile.data["wallet"]["stubs"] = profile.stubs + payout * qty
             comp = {
                 "id": oid, "listing_id": entry["id"], "item_id": entry["id"],
                 "name": entry["name"], "price": price, "payout": payout,
@@ -5411,19 +5527,23 @@ def marketplace_submit_order(profile, params, catalog_items=None, roster_players
             "id": oid, "listing_id": entry["id"], "item_id": entry["id"],
             "name": entry["name"], "price": price, "payout": payout,
             "is_sell": 1, "quantity": qty, "type_id": entry["type_id"],
-            "timestamp": _now_iso(), "status": "active",
+            "timestamp": _now_iso(), "created_epoch": time.time(),
+            "fill_after_sec": _market_order_fill_delay(price, int(entry["buy_now"]), int(entry["sell_now"]), True),
+            "status": "active",
         }
         profile.data.setdefault("market_orders", []).append(active)
         profile.save()
         return elem("order", {**active, "stubs": profile.stubs})
 
     # Buy or Buy Now
-    if profile.stubs < price:
+    total_cost = price * qty
+    if profile.stubs < total_cost:
         return elem("order", {"id": 0, "error": "Insufficient Stubs."})
     profile.data.setdefault("wallet", {"stubs": DEFAULT_STUBS, "tickets": DEFAULT_TICKETS})
-    profile.data["wallet"]["stubs"] = profile.stubs - price
+    profile.data["wallet"]["stubs"] = profile.stubs - total_cost
     if is_instant:
-        _grant_market_item(profile, entry)
+        for _ in range(qty):
+            _grant_market_item(profile, entry)
         comp = {
             "id": oid, "listing_id": entry["id"], "item_id": entry["id"],
             "name": entry["name"], "price": price, "payout": price,
@@ -5439,7 +5559,9 @@ def marketplace_submit_order(profile, params, catalog_items=None, roster_players
         "id": oid, "listing_id": entry["id"], "item_id": entry["id"],
         "name": entry["name"], "price": price, "payout": price,
         "is_sell": 0, "quantity": qty, "type_id": entry["type_id"],
-        "timestamp": _now_iso(), "status": "active",
+        "timestamp": _now_iso(), "created_epoch": time.time(),
+        "fill_after_sec": _market_order_fill_delay(price, int(entry["buy_now"]), int(entry["sell_now"]), False),
+        "status": "active",
     }
     profile.data.setdefault("market_orders", []).append(active)
     profile.save()
@@ -5453,18 +5575,21 @@ def marketplace_cancel_order(profile, params, catalog_items=None, roster_players
     if idx is None:
         return elem("order", {"id": oid, "status": "not_found", "stubs": profile.stubs})
     order = orders.pop(idx)
+    qty = max(1, int(order.get("quantity", 1)))
     if int(order.get("is_sell", 0)) == 0:
         profile.data.setdefault("wallet", {"stubs": DEFAULT_STUBS, "tickets": DEFAULT_TICKETS})
-        profile.data["wallet"]["stubs"] = profile.stubs + int(order.get("price", 0))
+        profile.data["wallet"]["stubs"] = profile.stubs + int(order.get("price", 0)) * qty
     else:
         entry = _find_market_entry(order.get("item_id", 0), catalog_items, roster_players)
         if entry is not None:
-            _grant_market_item(profile, entry)
+            for _ in range(qty):
+                _grant_market_item(profile, entry)
     profile.save()
     return elem("order", {"id": oid, "status": "cancelled", "stubs": profile.stubs})
 
 
-def marketplace_my_orders_xml(profile):
+def marketplace_my_orders_xml(profile, catalog_items=None, roster_players=None):
+    _settle_due_market_orders(profile, catalog_items=catalog_items, roster_players=roster_players)
     orders = profile.data.get("market_orders", [])
     rows = "".join(
         elem("order", {**o, "display_date": str(o.get("timestamp", ""))[:10]})
@@ -5473,7 +5598,8 @@ def marketplace_my_orders_xml(profile):
     return elem("orders", {"count": len(orders), "total_pages": 1, "stubs": profile.stubs}, rows)
 
 
-def marketplace_completed_orders_xml(profile, params):
+def marketplace_completed_orders_xml(profile, params, catalog_items=None, roster_players=None):
+    _settle_due_market_orders(profile, catalog_items=catalog_items, roster_players=roster_players)
     page = max(1, bounded_int((params or {}).get("page", 1), 1, minimum=1))
     per_page = 20
     completed = list(reversed(profile.data.get("market_completed", [])))
@@ -5503,7 +5629,19 @@ def _team_collection_pool(team_id, roster_players=None):
     return pool
 
 
+def _collection_required_count(total_cards):
+    total_cards = max(0, int(total_cards))
+    return min(total_cards, 5) if total_cards > 0 else 0
+
+
 def _team_collection_reward(team_id, roster_players=None):
+    legend_pid = MLB15_TEAM_LEGENDS.get(int(team_id))
+    if legend_pid is not None and roster_players:
+        for p in roster_players:
+            rid = int(p.get("roster_player_id", p.get("id", -1)))
+            pid = int(p.get("id", -1))
+            if rid == legend_pid or pid == legend_pid:
+                return p
     pool = _team_collection_pool(team_id, roster_players)
     if pool:
         return pool[0]
@@ -5526,6 +5664,50 @@ def _team_id_from_filter(filter_team_name):
     return 0
 
 
+def collections_calculate_xml(profile, roster_players=None):
+    inv = profile.data.get("inventory", {})
+    owned_ids = {int(c.get("roster_player_id", k)) for k, c in inv.items()}
+    claimed_set = {int(x) for x in profile.data.get("collections_claimed", [])}
+    rows = []
+    eligible_count = 0
+    total_owned = 0
+    total_cards = 0
+    for tid, abbr, *_ in MLB_VSCPU_TEAMS:
+        pool = _team_collection_pool(tid, roster_players)
+        t_total = len(pool)
+        t_owned = sum(1 for p in pool if int(p.get("roster_player_id", p["id"])) in owned_ids)
+        req = _collection_required_count(t_total)
+        claimed = tid in claimed_set
+        can_reward = (not claimed) and t_total > 0 and t_owned >= req
+        if can_reward:
+            eligible_count += 1
+        total_owned += t_owned
+        total_cards += t_total
+        reward = _team_collection_reward(tid, roster_players)
+        rows.append(elem("collection", {
+            "team_id": tid,
+            "abbr": abbr,
+            "team_name": MLB_TEAM_META[tid][1],
+            "owned": t_owned,
+            "total": t_total,
+            "required": req,
+            "can_reward": "true" if can_reward else "false",
+            "claimed": "true" if claimed else "false",
+            "reward_id": int(reward.get("roster_player_id", reward.get("id", 0))),
+            "reward_name": str(reward.get("name", "")),
+        }))
+    claimed_count = len(claimed_set)
+    return elem("collections", {
+        "count": 30,
+        "claimed": claimed_count,
+        "eligible": eligible_count,
+        "reward": eligible_count,
+        "total_owned": total_owned,
+        "total_cards": total_cards,
+        "bonus_pct": claimed_count * 5,
+    }, "".join(rows))
+
+
 def collections_view_xml(profile, params, roster_players=None):
     params = params or {}
     team_id = _team_id_from_filter(params.get("filter_team_name") or params.get("team_id") or "BAL")
@@ -5535,9 +5717,9 @@ def collections_view_xml(profile, params, roster_players=None):
     pool = _team_collection_pool(team_id, roster_players)
     total_cards = len(pool)
     owned_count = sum(1 for p in pool if int(p.get("roster_player_id", p["id"])) in owned_ids)
-    # Require >= 5 owned cards OR full team to reward so players can unlock locally
+    req_count = _collection_required_count(total_cards)
     claimed = team_id in set(profile.data.get("collections_claimed", []))
-    can_reward = (not claimed) and total_cards > 0 and (owned_count >= total_cards or owned_count >= min(total_cards, 5))
+    can_reward = (not claimed) and total_cards > 0 and owned_count >= req_count
 
     displayed = [p for p in pool if int(p.get("roster_player_id", p["id"])) in owned_ids] if show_owned else pool
     squad_ids = _in_squad_ids(profile)
@@ -5572,6 +5754,7 @@ def collections_view_xml(profile, params, roster_players=None):
             "team_name": MLB_TEAM_META[team_id][1],
             "owned": owned_count,
             "total": total_cards,
+            "required": req_count,
             "progress": owned_count,
             "progress_cur": owned_count,
             "progress_total": total_cards,
@@ -5593,8 +5776,22 @@ def collections_view_xml(profile, params, roster_players=None):
 def collections_reward_me(profile, params, roster_players=None):
     team_id = _team_id_from_filter((params or {}).get("filter_team_name") or (params or {}).get("team_id") or "BAL")
     claimed = profile.data.setdefault("collections_claimed", [])
-    if team_id in claimed:
-        return elem("collections", {"count": 0, "reward": 0, "claimed": "true", "stubs": profile.stubs})
+    inv = profile.data.get("inventory", {})
+    owned_ids = {int(c.get("roster_player_id", k)) for k, c in inv.items()}
+    pool = _team_collection_pool(team_id, roster_players)
+    total_cards = len(pool)
+    owned_count = sum(1 for p in pool if int(p.get("roster_player_id", p["id"])) in owned_ids)
+    req_count = _collection_required_count(total_cards)
+    if team_id in claimed or total_cards == 0 or owned_count < req_count:
+        return elem("collections", {
+            "count": 0,
+            "reward": 0,
+            "claimed": "true" if team_id in claimed else "false",
+            "can_reward": "false",
+            "owned": owned_count,
+            "required": req_count,
+            "stubs": profile.stubs,
+        })
     reward = _team_collection_reward(team_id, roster_players)
     card = _card_from_roster_player(reward) if "roster_player_id" in reward else copy.deepcopy(reward)
     profile._add_card_to_inventory(card)
@@ -5602,7 +5799,177 @@ def collections_reward_me(profile, params, roster_players=None):
     profile.data.setdefault("wallet", {"stubs": DEFAULT_STUBS, "tickets": DEFAULT_TICKETS})
     profile.data["wallet"]["stubs"] = profile.stubs + 500
     profile.save()
-    return elem("collections", {"count": 1, "reward": 1, "reward_stubs": 500, "stubs": profile.stubs}, _player_xml(card, "reward_card", _card_ui_attrs(card)))
+    return elem("collections", {
+        "count": 1,
+        "reward": 1,
+        "reward_stubs": 500,
+        "bonus_pct": len(claimed) * 5,
+        "stubs": profile.stubs,
+    }, _player_xml(card, "reward_card", _card_ui_attrs(card)))
+
+
+# ---------------------------------------------------------------------------
+# Stadiums (66 real stadiums from item_data.xml)
+# ---------------------------------------------------------------------------
+
+_FALLBACK_STADIUMS = (
+    {"id": 10085, "item_id": 10085, "type_id": 1, "stadium_id": 0, "stadium_type_id": 0, "rarity_id": 2, "name": "Oriole Park", "built": "1992", "capacity": 48876, "elevation": 20, "grass_id": 1, "texture_name": "stadium_test"},
+    {"id": 10086, "item_id": 10086, "type_id": 1, "stadium_id": 1, "stadium_type_id": 0, "rarity_id": 2, "name": "Fenway Park", "built": "1912", "capacity": 37402, "elevation": 21, "grass_id": 1, "texture_name": "stadium_test"},
+    {"id": 10087, "item_id": 10087, "type_id": 1, "stadium_id": 2, "stadium_type_id": 0, "rarity_id": 2, "name": "Yankee Stadium", "built": "2009", "capacity": 52325, "elevation": 55, "grass_id": 1, "texture_name": "stadium_test"},
+    {"id": 10088, "item_id": 10088, "type_id": 1, "stadium_id": 3, "stadium_type_id": 0, "rarity_id": 2, "name": "Tropicana Field", "built": "1990", "capacity": 36973, "elevation": 15, "grass_id": 0, "texture_name": "stadium_test"},
+)
+
+
+def _clean_stadium_name(name):
+    return str(name or "").replace("^e^", "").strip()
+
+
+def _stadium_price(rarity_id, stadium_type_id):
+    stype = int(stadium_type_id)
+    rar = int(rarity_id)
+    if stype == 4 or rar >= 3:
+        return 1500
+    if stype == 0 or rar == 2:
+        return 500
+    return 150
+
+
+def _stadium_catalog(catalog_items=None):
+    rows = []
+    for it in (catalog_items or []):
+        if int(it.get("type_id", -1)) != 1:
+            continue
+        sid = _safe_int_attr(it.get("stadium_id", -1), -1)
+        if sid < 0:
+            continue
+        rows.append(it)
+    if not rows:
+        return [dict(s) for s in _FALLBACK_STADIUMS]
+    rows.sort(key=lambda it: (
+        _safe_int_attr(it.get("stadium_type_id", 99), 99),
+        _safe_int_attr(it.get("stadium_id", 0), 0),
+        int(it.get("id", 0)),
+    ))
+    return rows
+
+
+def _unlocked_stadium_ids(profile, catalog_items=None):
+    unlocked = {int(x) for x in profile.data.get("stadiums", [1, 2, 3])}
+    cat_by_item_id = {int(it["id"]): it for it in _stadium_catalog(catalog_items)}
+    for iid_str, it in (profile.data.get("items", {}) or {}).items():
+        if int(it.get("type_id", -1)) != 1 or int(it.get("quantity", 1)) <= 0:
+            continue
+        sid = _safe_int_attr(it.get("stadium_id", -1), -1)
+        if sid < 0 and str(iid_str).isdigit():
+            cat = cat_by_item_id.get(int(iid_str))
+            if cat is not None:
+                sid = _safe_int_attr(cat.get("stadium_id", -1), -1)
+        if sid >= 0:
+            unlocked.add(sid)
+    return sorted(unlocked)
+
+
+def unlocked_stadiums_xml(profile, catalog_items=None):
+    cat_by_sid = {int(it["stadium_id"]): it for it in _stadium_catalog(catalog_items)}
+    s_ids = _unlocked_stadium_ids(profile, catalog_items=catalog_items)
+    rows = []
+    for sid in s_ids:
+        meta = cat_by_sid.get(sid)
+        name = _clean_stadium_name(meta.get("name", f"Stadium {sid}")) if meta else f"Stadium {sid}"
+        rows.append(elem("stadium", {"id": sid, "stadium_id": sid, "unlocked": 1, "name": name}))
+    return elem("stadiums", {"count": len(s_ids)}, "".join(rows))
+
+
+def view_stadiums_xml(profile, params=None, catalog_items=None):
+    catalog = _stadium_catalog(catalog_items)
+    unlocked = set(_unlocked_stadium_ids(profile, catalog_items=catalog_items))
+    per_page = 10
+    total_pages = max(1, (len(catalog) + per_page - 1) // per_page)
+    all_rows = []
+    page_nodes = []
+    for page_idx in range(total_pages):
+        chunk = catalog[page_idx * per_page : (page_idx + 1) * per_page]
+        chunk_xml = []
+        for it in chunk:
+            sid = int(it["stadium_id"])
+            rar = _safe_int_attr(it.get("rarity_id", 2), 2)
+            stype = _safe_int_attr(it.get("stadium_type_id", 0), 0)
+            price = _stadium_price(rar, stype)
+            row_xml = elem("stadium", {
+                "id": sid,
+                "item_id": int(it["id"]),
+                "stadium_id": sid,
+                "name": _clean_stadium_name(it.get("name", f"Stadium {sid}")),
+                "price": price,
+                "cost": price,
+                "unlocked": 1 if sid in unlocked else 0,
+                "rarity_id": rar,
+                "stadium_type_id": stype,
+                "built": str(it.get("built", "")),
+                "capacity": _safe_int_attr(it.get("capacity", 0), 0),
+                "elevation": _safe_int_attr(it.get("elevation", 0), 0),
+                "grass_id": _safe_int_attr(it.get("grass_id", 1), 1),
+                "texture_name": str(it.get("texture_name", "stadium_test")),
+            })
+            all_rows.append(row_xml)
+            chunk_xml.append(row_xml)
+        page_nodes.append(elem("page", {"name": str(page_idx + 1), "count": len(chunk_xml)}, "".join(chunk_xml)))
+    return (
+        elem("view_stadiums", {"count": len(catalog), "total_pages": total_pages}, "".join(page_nodes))
+        + elem("stadiums", {"count": len(catalog)}, "".join(all_rows))
+    )
+
+
+def buy_stadium_xml(profile, params=None, catalog_items=None):
+    params = params or {}
+    raw_id = bounded_int(params.get("stadium_id", params.get("id", -1)), -1)
+    catalog = _stadium_catalog(catalog_items)
+    entry = next(
+        (it for it in catalog if int(it["stadium_id"]) == raw_id or int(it["id"]) == raw_id),
+        None,
+    )
+    if entry is not None:
+        sid = int(entry["stadium_id"])
+        item_id = int(entry["id"])
+        rar = _safe_int_attr(entry.get("rarity_id", 2), 2)
+        stype = _safe_int_attr(entry.get("stadium_type_id", 0), 0)
+        price = _stadium_price(rar, stype)
+        unlocked = set(_unlocked_stadium_ids(profile, catalog_items=catalog_items))
+        if sid in unlocked:
+            return elem("stadium", {
+                "id": sid, "item_id": item_id, "stadium_id": sid,
+                "unlocked": 1, "price": 0, "stubs": profile.stubs,
+            })
+        if profile.stubs < price:
+            return elem("stadium", {
+                "id": sid, "item_id": item_id, "stadium_id": sid,
+                "unlocked": 0, "error": "Insufficient Stubs.",
+                "price": price, "stubs": profile.stubs,
+            })
+        profile.data.setdefault("wallet", {"stubs": DEFAULT_STUBS, "tickets": DEFAULT_TICKETS})
+        profile.data["wallet"]["stubs"] = profile.stubs - price
+        stadiums = profile.data.setdefault("stadiums", [1, 2, 3])
+        if sid not in stadiums:
+            stadiums.append(sid)
+        owned_items = profile.data.setdefault("items", {})
+        key = str(item_id)
+        if key in owned_items:
+            owned_items[key]["quantity"] = int(owned_items[key].get("quantity", 1)) + 1
+        else:
+            stored = copy.deepcopy(entry)
+            stored["quantity"] = 1
+            owned_items[key] = stored
+        profile.save()
+        return elem("stadium", {
+            "id": sid, "item_id": item_id, "stadium_id": sid,
+            "unlocked": 1, "price": price, "stubs": profile.stubs,
+        })
+    if raw_id >= 0:
+        stadiums = profile.data.setdefault("stadiums", [1, 2, 3])
+        if raw_id not in stadiums:
+            stadiums.append(raw_id)
+            profile.save()
+    return elem("stadium", {"id": raw_id, "stadium_id": raw_id, "unlocked": 1, "stubs": profile.stubs})
 
 
 # ---------------------------------------------------------------------------
@@ -7039,21 +7406,13 @@ def handle_dd_route(route, profile, params, files, catalog_items=None, roster_pl
         return elem("training", {"count": 0})
 
     if route == "arena_buy_stadiums.unlocked_stadiums":
-        s_ids = profile.data.get("stadiums", [1, 2, 3])
-        inner = "".join(elem("stadium", {"id": sid, "unlocked": 1}) for sid in s_ids)
-        return elem("stadiums", {"count": len(s_ids)}, inner)
+        return unlocked_stadiums_xml(profile, catalog_items=catalog_items)
 
     if route == "arena_buy_stadiums.view_stadiums":
-        s_ids = profile.data.get("stadiums", [1, 2, 3])
-        inner = "".join(elem("stadium", {"id": sid, "price": 0, "unlocked": 1}) for sid in s_ids)
-        return elem("stadiums", {"count": len(s_ids)}, inner)
+        return view_stadiums_xml(profile, params, catalog_items=catalog_items)
 
     if route == "arena_buy_stadiums.buy_stadium":
-        sid = bounded_int(params.get("stadium_id", params.get("id", 0)), 0)
-        if sid and sid not in profile.data.setdefault("stadiums", []):
-            profile.data["stadiums"].append(sid)
-            profile.save()
-        return elem("stadium", {"id": sid, "unlocked": 1, "stubs": profile.stubs})
+        return buy_stadium_xml(profile, params, catalog_items=catalog_items)
 
     if route == "arena_achievements.view_patches":
         return patches_xml(profile)
@@ -7079,8 +7438,7 @@ def handle_dd_route(route, profile, params, files, catalog_items=None, roster_pl
         return collections_view_xml(profile, params, roster_players=roster_players)
 
     if route == "arena_collection.calculate":
-        claimed = len(profile.data.get("collections_claimed", []))
-        return elem("collections", {"count": 30, "claimed": claimed, "reward": 0})
+        return collections_calculate_xml(profile, roster_players=roster_players)
 
     if route == "arena_collection.reward_me":
         return collections_reward_me(profile, params, roster_players=roster_players)
@@ -7116,7 +7474,7 @@ def handle_dd_route(route, profile, params, files, catalog_items=None, roster_pl
         return marketplace_view_xml(profile, params, catalog_items=catalog_items, roster_players=roster_players)
 
     if route == "marketplace.view_listing":
-        return marketplace_listing_xml(params, catalog_items=catalog_items, roster_players=roster_players)
+        return marketplace_listing_xml(params, catalog_items=catalog_items, roster_players=roster_players, profile=profile)
 
     if route == "marketplace.submit_order":
         return marketplace_submit_order(profile, params, catalog_items=catalog_items, roster_players=roster_players)
@@ -7125,12 +7483,13 @@ def handle_dd_route(route, profile, params, files, catalog_items=None, roster_pl
         return marketplace_cancel_order(profile, params, catalog_items=catalog_items, roster_players=roster_players)
 
     if route == "marketplace.view_my_orders":
-        return marketplace_my_orders_xml(profile)
+        return marketplace_my_orders_xml(profile, catalog_items=catalog_items, roster_players=roster_players)
 
     if route == "marketplace.view_completed_orders":
-        return marketplace_completed_orders_xml(profile, params)
+        return marketplace_completed_orders_xml(profile, params, catalog_items=catalog_items, roster_players=roster_players)
 
     if route == "orders.total_pages":
+        _settle_due_market_orders(profile, catalog_items=catalog_items, roster_players=roster_players)
         total = max(1, (len(profile.data.get("market_completed", [])) + 19) // 20)
         return elem("orders", {"total_pages": total, "count": len(profile.data.get("market_completed", []))})
 

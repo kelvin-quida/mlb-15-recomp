@@ -34,6 +34,41 @@ _PLR_CAREER_STRIDE = 12
 _ROSTER_HLPR_STRIDE = 0x1F7
 _ACTIONSHOT_STRIP = str.maketrans("", "", " '.,`-")
 
+# Official 30 MLB 15: The Show Diamond Dynasty franchise Legends (0-based team_id -> roster_player_id)
+MLB15_TEAM_LEGENDS = {
+    0: 3076,   # BAL - Brooks Robinson (3B, 88)
+    1: 3794,   # BOS - Ted Williams (LF, 99)
+    2: 3039,   # NYY - Yogi Berra (C, 95)
+    3: 1026,   # TB  - Fred McGriff (1B, 92)
+    4: 15644,  # TOR - Joe Carter (LF, 85)
+    5: 15647,  # CWS - Jack McDowell (SP, 89)
+    6: 291,    # CLE - Kenny Lofton (CF, 88)
+    7: 3056,   # DET - Al Kaline (RF, 97)
+    8: 15643,  # KC  - George Brett (3B, 94)
+    9: 3058,   # MIN - Harmon Killebrew (1B, 90)
+    10: 3043,  # LAA - Rod Carew (2B, 93)
+    11: 3476,  # OAK - Dennis Eckersley (CP, 96)
+    12: 656,   # SEA - Edgar Martinez (1B, 93)
+    13: 3077,  # TEX - Nolan Ryan (SP, 98)
+    14: 1139,  # HOU - Jeff Bagwell (1B, 98)
+    15: 3070,  # ATL - Phil Niekro (SP, 92)
+    16: 858,   # MIA - Cliff Floyd (LF, 89)
+    17: 15646, # WSH - Andre Dawson (RF, 94)
+    18: 3080,  # NYM - Tom Seaver (SP, 97)
+    19: 3078,  # PHI - Mike Schmidt (3B, 99)
+    20: 3037,  # CHC - Ernie Banks (SS, 93)
+    21: 3299,  # CIN - Johnny Bench (C, 97)
+    22: 3088,  # MIL - Robin Yount (SS, 88)
+    23: 3059,  # PIT - Ralph Kiner (LF, 98)
+    24: 3627,  # STL - Ozzie Smith (SS, 90)
+    25: 1369,  # ARI - Steve Finley (CF, 85)
+    26: 152,   # COL - Dante Bichette (RF, 85)
+    27: 8253,  # LAD - Orel Hershiser (SP, 91)
+    28: 9024,  # SD  - Dave Winfield (RF, 96)
+    29: 15645, # SF  - Will Clark (1B, 92)
+}
+MLB15_LEGEND_TO_TEAM = {pid: tid for tid, pid in MLB15_TEAM_LEGENDS.items()}
+
 # 2015 MiLB (D_TEAM_PROF indices 34..123) -> 0-based MLB parent team_id (0..29).
 # Minor-league teams are grouped by MiLB league/division, NOT in MLB 0..29 order.
 _MINOR_TO_MLB_TEAM = {
@@ -511,6 +546,11 @@ def load_roster_players(zip_path):
             velocity = 20
             movement = 20
 
+        is_legend = roster_pid in MLB15_LEGEND_TO_TEAM
+        effective_team_id = 33 if is_legend else team_id
+        effective_orig_team_id = MLB15_LEGEND_TO_TEAM[roster_pid] if is_legend else team_id
+        effective_rarity = 5 if is_legend else rarity
+
         out.append({
             "id": roster_pid,
             "item_id": roster_pid,
@@ -527,13 +567,13 @@ def load_roster_players(zip_path):
             "ovr": ovr,
             "rank": ovr,
             "potential": potential,
-            "rarity_id": rarity,
-            "team_id": team_id,
-            "mlb_team_id": team_id,
-            "original_team_id": team_id,
+            "rarity_id": effective_rarity,
+            "team_id": effective_team_id,
+            "mlb_team_id": effective_team_id,
+            "original_team_id": effective_orig_team_id,
             "actionshot_handle": actionshot_handle,
             "has_actionshot": True,
-            "i_am_legend": (team_id in (32, 33)),
+            "i_am_legend": is_legend,
             "jersey_number": jersey,
             "age": age,
             "height": height_in,

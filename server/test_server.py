@@ -2154,9 +2154,10 @@ class DiamondDynastyAuditFixTests(unittest.TestCase):
             prof.save()
             router = Router(prof, rosters, 10215)
 
-            # Collections
+            # Collections (gating + authentic BAL Legend reward)
             cc_calc = parse_xml(router.dispatch("arena_collection.calculate", {}, {})[0]).find("./response/collections")
             self.assertEqual(cc_calc.attrib["count"], "30")
+            self.assertEqual(len(cc_calc.findall("./collection")), 30)
             cc = parse_xml(router.dispatch("arena_collection.view", {"filter_team_name": "BAL", "show_owned": "0"}, {})[0]).find("./response")
             sd = cc.find("./side_data")
             self.assertIsNotNone(sd)
@@ -2167,11 +2168,32 @@ class DiamondDynastyAuditFixTests(unittest.TestCase):
                 sd.attrib.get("collection_progress_display"),
                 f"{sd.attrib['progress_cur']}/{sd.attrib['progress_total']}",
             )
-            self.assertIsNotNone(cc.find("./reward_card"))
+            reward_el = cc.find("./reward_card")
+            self.assertIsNotNone(reward_el)
+            if roster:
+                self.assertEqual(reward_el.attrib["roster_player_id"], "3076")
+                self.assertEqual(reward_el.attrib["i_am_legend"], "true")
+                self.assertEqual(reward_el.attrib["rarity_id"], "5")
             self.assertIsNotNone(cc.find("./dynamic_filters"))
+
+            # Reject premature claim before owning enough BAL cards
+            bal_pool = [p for p in (roster or []) if int(p.get("mlb_team_id", p.get("team_id", -1))) == 0]
+            if roster:
+                prof.data["inventory"] = {}
+                rm_early = parse_xml(router.dispatch("arena_collection.reward_me", {"filter_team_name": "BAL"}, {})[0]).find("./response/collections")
+                self.assertEqual(rm_early.attrib["reward"], "0")
+                self.assertEqual(prof.stubs, 1000)
+                for p in bal_pool[:5]:
+                    prof.data["inventory"][str(p["id"])] = {**dict(p), "quantity": 1}
+                prof.save()
+                cc_ready = parse_xml(router.dispatch("arena_collection.view", {"filter_team_name": "BAL", "show_owned": "0"}, {})[0]).find("./response/side_data")
+                self.assertEqual(cc_ready.attrib["can_reward"], "true")
+
             rm1 = parse_xml(router.dispatch("arena_collection.reward_me", {"filter_team_name": "BAL"}, {})[0]).find("./response/collections")
             self.assertEqual(rm1.attrib["reward"], "1")
             self.assertEqual(prof.stubs, 1500)
+            if roster:
+                self.assertIn("3076", prof.data["inventory"])
             rm2 = parse_xml(router.dispatch("arena_collection.reward_me", {"filter_team_name": "BAL"}, {})[0]).find("./response/collections")
             self.assertEqual(rm2.attrib["reward"], "0")
             self.assertEqual(prof.stubs, 1500)
@@ -3666,6 +3688,192 @@ class DiamondDynastyAuditFixTests(unittest.TestCase):
             self.assertEqual(pe_after.attrib["sp_slot_1"], "62")
             self.assertEqual(pe_after.attrib["releiver_slot_2"], "85")
             self.assertEqual(pe_after.attrib["closer_slot_1"], "75")
+
+    def test_step5_legends_collections_market_fill_and_66_stadiums(self):
+        import time
+        from rosters import MLB15_TEAM_LEGENDS
+
+        content_dir = Path(__file__).resolve().parent / "content"
+        zip_path = content_dir / "live_roster.zip"
+        item_xml = content_dir / "item_data.xml"
+        rosters = RosterStore(content_dir) if zip_path.is_file() else RosterStore()
+        roster = rosters.load_players() if zip_path.is_file() else None
+
+        with tempfile.TemporaryDirectory() as tmp:
+            prof = LocalProfile.from_name(tmp, "step5_test", online_id="PS3Player", roster_players=roster, stubs=10000)
+            prof.data["team"]["created"] = True
+            prof.save()
+            router = Router(prof, rosters, 10215)
+
+            # 1. Authentic 30 MLB 15 Legends & zero Team-32 Free Agent false positives
+            if roster:
+                legends = [p for p in roster if p.get("i_am_legend")]
+                self.assertEqual(len(legends), 30)
+                legend_ids = {int(p["roster_player_id"]) for p in legends}
+                self.assertEqual(legend_ids, set(MLB15_TEAM_LEGENDS.values()))
+                for p in legends:
+                    self.assertEqual(int(p["rarity_id"]), 5)
+                    self.assertEqual(int(p["team_id"]), 33)
+                by_id = {int(p["roster_player_id"]): p for p in roster}
+                for fake_fa_id in (14845, 3596):  # Juan Oviedo, Rich Hill (team 32)
+                    if fake_fa_id in by_id:
+                        self.assertFalse(by_id[fake_fa_id]["i_am_legend"])
+                for overflow_id, expected_orig in ((3056, 7), (9024, 28), (15646, 17), (656, 12), (152, 26)):
+                    self.assertTrue(by_id[overflow_id]["i_am_legend"])
+                    self.assertEqual(int(by_id[overflow_id]["original_team_id"]), expected_orig)
+
+                mv_leg = parse_xml(
+                    router.dispatch("marketplace.view", {"page": "1", "main_filter": "LEGEND"}, {})[0]
+                ).findall("./response/items/item")
+                self.assertEqual(len(mv_leg), 20)
+                for item in mv_leg:
+                    self.assertEqual(item.attrib["i_am_legend"], "true")
+                    self.assertEqual(item.attrib["rarity_id"], "5")
+
+                # 2. Collections calculate & authentic franchise rewards + +5% Stubs bonus
+                for team_abbr, exp_id in (("BAL", "3076"), ("BOS", "3794"), ("DET", "3056"), ("PHI", "3078")):
+                    rc = parse_xml(
+                        router.dispatch("arena_collection.view", {"filter_team_name": team_abbr}, {})[0]
+                    ).find("./response/reward_card")
+                    self.assertEqual(rc.attrib["roster_player_id"], exp_id)
+                    self.assertEqual(rc.attrib["i_am_legend"], "true")
+                    self.assertEqual(rc.attrib["rarity_id"], "5")
+
+                prof.data["inventory"] = {}
+                det_pool = [p for p in roster if int(p.get("mlb_team_id", -1)) == 7]
+                for p in det_pool[:5]:
+                    prof.data["inventory"][str(p["id"])] = {**dict(p), "quantity": 1}
+                prof.save()
+                calc = parse_xml(router.dispatch("arena_collection.calculate", {}, {})[0]).find("./response/collections")
+                self.assertEqual(calc.attrib["count"], "30")
+                self.assertEqual(calc.attrib["eligible"], "1")
+                self.assertEqual(calc.attrib["claimed"], "0")
+                self.assertEqual(calc.attrib["bonus_pct"], "0")
+                det_row = next(c for c in calc.findall("./collection") if c.attrib["abbr"] == "DET")
+                self.assertEqual(det_row.attrib["can_reward"], "true")
+                self.assertEqual(det_row.attrib["reward_id"], "3056")
+                rm_det = parse_xml(
+                    router.dispatch("arena_collection.reward_me", {"filter_team_name": "DET"}, {})[0]
+                ).find("./response/collections")
+                self.assertEqual(rm_det.attrib["reward"], "1")
+                self.assertEqual(rm_det.attrib["bonus_pct"], "5")
+                self.assertIn("3056", prof.data["inventory"])
+                rm_det2 = parse_xml(
+                    router.dispatch("arena_collection.reward_me", {"filter_team_name": "DET"}, {})[0]
+                ).find("./response/collections")
+                self.assertEqual(rm_det2.attrib["reward"], "0")
+
+            # 3. Offline Marketplace order-fill simulation (buy & sell)
+            mv_all = parse_xml(
+                router.dispatch("marketplace.view", {"page": "1", "main_filter": "MLB_PLAYER"}, {})[0]
+            ).findall("./response/items/item")
+            target = mv_all[-1]
+            lid = target.attrib["id"]
+            if int(target.attrib["buy_now"]) > 3000:
+                mv_last = parse_xml(
+                    router.dispatch("marketplace.view", {"page": "999", "main_filter": "MLB_PLAYER"}, {})[0]
+                ).findall("./response/items/item")
+                target = mv_last[0]
+                lid = target.attrib["id"]
+            buy_price = max(50, int(target.attrib["sell_now"]))
+            prof.data["inventory"].pop(lid, None)
+            prof.save()
+
+            bo = parse_xml(router.dispatch("marketplace.submit_order", {
+                "listing_id": lid, "is_instant": "false", "is_sell": "false", "price": str(buy_price), "quantity": "1",
+            }, {})[0]).find("./response/order")
+            self.assertGreater(int(bo.attrib["id"]), 0)
+            my_now = parse_xml(router.dispatch("marketplace.view_my_orders", {}, {})[0]).findall("./response/orders/order")
+            self.assertEqual(len(my_now), 1)
+            self.assertNotIn(lid, prof.data["inventory"])
+
+            # Backdate buy order past fill_after_sec and verify auto-settlement
+            prof.data["market_orders"][0]["created_epoch"] = time.time() - 999
+            prof.save()
+            my_after = parse_xml(router.dispatch("marketplace.view_my_orders", {}, {})[0]).findall("./response/orders/order")
+            self.assertEqual(len(my_after), 0)
+            self.assertIn(lid, prof.data["inventory"])
+            mv_flag = parse_xml(
+                router.dispatch("marketplace.view", {"page": "1", "main_filter": "MLB_PLAYER"}, {})[0]
+            ).find("./response/items")
+            self.assertEqual(mv_flag.attrib["has_newly_completed_orders"], "1")
+
+            # Custom sell order -> auto-settlement pays Stubs minus 10% tax
+            stubs_before_sell = prof.stubs
+            sell_price = 200
+            expected_payout = max(1, int(round(sell_price * 0.90)))
+            so = parse_xml(router.dispatch("marketplace.submit_order", {
+                "listing_id": lid, "is_instant": "false", "is_sell": "true", "price": str(sell_price), "quantity": "1",
+            }, {})[0]).find("./response/order")
+            self.assertGreater(int(so.attrib["id"]), 0)
+            self.assertNotIn(lid, prof.data["inventory"])
+            prof.data["market_orders"][0]["created_epoch"] = time.time() - 999
+            prof.save()
+            comp_orders = parse_xml(
+                router.dispatch("marketplace.view_completed_orders", {"page": "1"}, {})[0]
+            ).findall("./response/orders/order")
+            self.assertGreaterEqual(len(comp_orders), 2)
+            self.assertEqual(prof.stubs, stubs_before_sell + expected_payout)
+            self.assertFalse(prof.data.get("market_has_new_completed"))
+
+            # 4. Real 66 stadiums from item_data.xml
+            if item_xml.is_file():
+                vs = parse_xml(router.dispatch("arena_buy_stadiums.view_stadiums", {}, {})[0]).find("./response")
+                vs_root = vs.find("./view_stadiums")
+                self.assertEqual(vs_root.attrib["count"], "66")
+                self.assertIsNotNone(vs_root.find("./page[@name='1']"))
+                all_st = vs.findall("./stadiums/stadium")
+                self.assertEqual(len(all_st), 66)
+                by_type = {}
+                for s in all_st:
+                    st_t = s.attrib["stadium_type_id"]
+                    by_type[st_t] = by_type.get(st_t, 0) + 1
+                self.assertEqual(by_type, {"0": 30, "4": 10, "5": 26})
+
+                # Buy locked MLB stadium (stadium_id=0, Oriole Park, 500 Stubs)
+                stubs_before_st = prof.stubs
+                bs_mlb = parse_xml(
+                    router.dispatch("arena_buy_stadiums.buy_stadium", {"stadium_id": "0"}, {})[0]
+                ).find("./response/stadium")
+                self.assertEqual(bs_mlb.attrib["unlocked"], "1")
+                self.assertEqual(bs_mlb.attrib["price"], "500")
+                self.assertEqual(prof.stubs, stubs_before_st - 500)
+
+                # Buy locked Classic stadium by catalog item_id (1500 Stubs)
+                classic = next(s for s in all_st if s.attrib["stadium_type_id"] == "4" and s.attrib["unlocked"] == "0")
+                classic_item_id = classic.attrib["item_id"]
+                classic_sid = classic.attrib["stadium_id"]
+                bs_cls = parse_xml(
+                    router.dispatch("arena_buy_stadiums.buy_stadium", {"id": classic_item_id}, {})[0]
+                ).find("./response/stadium")
+                self.assertEqual(bs_cls.attrib["unlocked"], "1")
+                self.assertEqual(bs_cls.attrib["stadium_id"], classic_sid)
+                self.assertEqual(bs_cls.attrib["price"], "1500")
+
+                # Insufficient Stubs check
+                another_locked = next(s for s in all_st if s.attrib["stadium_id"] not in ("0", "1", "2", "3", classic_sid) and s.attrib["stadium_type_id"] == "4")
+                prof.data["wallet"]["stubs"] = 100
+                prof.save()
+                bs_fail = parse_xml(
+                    router.dispatch("arena_buy_stadiums.buy_stadium", {"stadium_id": another_locked.attrib["stadium_id"]}, {})[0]
+                ).find("./response/stadium")
+                self.assertEqual(bs_fail.attrib["unlocked"], "0")
+                self.assertIn("error", bs_fail.attrib)
+
+                # Buying a stadium via marketplace unlocks it in unlocked_stadiums
+                prof.data["wallet"]["stubs"] = 5000
+                prof.save()
+                mkt_st = next(s for s in all_st if s.attrib["stadium_id"] not in ("0", "1", "2", "3", classic_sid, another_locked.attrib["stadium_id"]) and s.attrib["stadium_type_id"] == "5")
+                mk_buy = parse_xml(router.dispatch("marketplace.submit_order", {
+                    "listing_id": mkt_st.attrib["item_id"], "is_instant": "true", "is_sell": "false", "price": "150", "quantity": "1",
+                }, {})[0]).find("./response/order")
+                self.assertGreater(int(mk_buy.attrib["id"]), 0)
+
+                unl = parse_xml(
+                    router.dispatch("arena_buy_stadiums.unlocked_stadiums", {}, {})[0]
+                ).findall("./response/stadiums/stadium")
+                unl_ids = {s.attrib["id"] for s in unl}
+                self.assertTrue({"0", classic_sid, mkt_st.attrib["stadium_id"]}.issubset(unl_ids))
 
 
 if __name__ == "__main__":
