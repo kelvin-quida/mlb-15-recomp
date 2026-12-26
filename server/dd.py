@@ -1085,7 +1085,7 @@ class LocalProfile:
                 team[k] = bounded_int(params[k], team.get(k, 0))
         for k, v in params.items():
             if k.startswith("uniform_"):
-                team.setdefault("uniform", {})[k] = xml_text(v, 64)
+                team.setdefault("uniform", {})[k] = xml_text(v, 1024)
         if files:
             for fname, info in files.items():
                 data = info.get("data", b"")

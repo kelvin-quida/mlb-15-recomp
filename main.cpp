@@ -150,6 +150,7 @@ void ps3_sampler_start(void);   /* ppu_loader.cpp (C++ linkage) */
 #if defined(_WIN32)
 extern "C" int  rsx_d3d12_backend_init(uint32_t w, uint32_t h, const char* title);
 extern "C" void rsx_d3d12_backend_set_main_rt_readback_range(uint32_t io_offset, uint32_t bytes);
+extern "C" void rsx_d3d12_backend_set_main_rt_sync_range(uint32_t io_offset, uint32_t bytes);
 extern "C" void rsx_d3d12_backend_present(void);
 extern "C" int  rsx_d3d12_backend_pump_messages(void);
 #  define rsx_backend_init    rsx_d3d12_backend_init
@@ -1370,6 +1371,14 @@ int main(int argc, char** argv)
     constexpr uint32_t board_scratch_end = 0x002C0100u;
     rsx_d3d12_backend_set_main_rt_readback_range(board_scratch_start,
                                                 board_scratch_end - board_scratch_start);
+    /* Diamond Dynasty bakes custom uniforms and logos (Uniform/Pants/Cap/FieldLogo
+     * mip pyramids) into this MAIN-RAM RSX IO region before Wws_Job/DXTJob compresses
+     * them into ArenaUniforms TX3 files. Using sync_range ensures zero cost when no
+     * draw targets this range during normal gameplay. */
+    constexpr uint32_t uniform_scratch_start = 0x034AB800u;
+    constexpr uint32_t uniform_scratch_end = 0x03B85E00u;
+    rsx_d3d12_backend_set_main_rt_sync_range(uniform_scratch_start,
+                                             uniform_scratch_end - uniform_scratch_start);
 #endif
     g_rsx_ready_evt = CreateEventA(NULL, TRUE, FALSE, NULL);
     CreateThread(NULL, 4u * 1024 * 1024, frame_clock, NULL, 0, NULL);

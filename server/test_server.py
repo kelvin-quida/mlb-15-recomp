@@ -1808,6 +1808,38 @@ class DiamondDynastyAuditFixTests(unittest.TestCase):
             self.assertEqual((rt["secondary_hue"], rt["secondary_saturation"], rt["secondary_brightness"]), _hsv_to_ps3(0, 0, 95))
             self.assertEqual((rt["tertiary_hue"], rt["tertiary_saturation"], rt["tertiary_brightness"]), _hsv_to_ps3(35, 90, 85))
 
+    def test_uniform_strings_not_truncated_at_64_chars(self):
+        jersey = "149,204,166,0,0,242,0,149,204,166,0,0,0,242,25,230,217,0,0,0,242,25,230,217,149,204,166,0,0,242,25,230,217,"
+        sockshoes = "149,204,166,0,0,0,242,25,230,217,149,204,166,0,0,242,0,149,204,166,25,230,217,0,0,242,149,204,166,"
+        fav_colors = "".join(f"{(i * 7) % 256},{(i * 11) % 256},{(i * 13) % 256}," for i in range(34))
+        self.assertGreater(len(jersey), 100)
+        self.assertGreater(len(sockshoes), 90)
+        self.assertGreater(len(fav_colors), 300)
+        with tempfile.TemporaryDirectory() as tmp:
+            prof = LocalProfile.from_name(tmp, "uni_len")
+            prof.data["team"]["created"] = True
+            prof.save()
+            router = Router(prof, RosterStore(), 10215)
+            router.dispatch(
+                "arena_team.upload_creation",
+                {
+                    "uniform_jersey_home": jersey,
+                    "uniform_sockshoes_home": sockshoes,
+                    "uniform_favorite_colors": fav_colors,
+                },
+                {},
+            )
+            reloaded = LocalProfile.from_name(tmp, "uni_len")
+            u = reloaded.data["team"]["uniform"]
+            self.assertEqual(u["uniform_jersey_home"], jersey)
+            self.assertEqual(u["uniform_sockshoes_home"], sockshoes)
+            self.assertEqual(u["uniform_favorite_colors"], fav_colors)
+            root = parse_xml(Router(reloaded, RosterStore(), 10215).dispatch("arena_team.view", {}, {})[0])
+            at = root.find("./response/arena_team")
+            self.assertEqual(at.attrib["uniform_jersey_home"], jersey)
+            self.assertEqual(at.attrib["uniform_sockshoes_home"], sockshoes)
+            self.assertEqual(at.attrib["uniform_favorite_colors"], fav_colors)
+
     def test_dd_home_rating_player_card_and_pack_reveal_bars(self):
         zip_path = Path(__file__).resolve().parent / "content" / "live_roster.zip"
         roster = load_roster_players(zip_path) if zip_path.is_file() else None
