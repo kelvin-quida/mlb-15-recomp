@@ -1405,13 +1405,14 @@ class DiamondDynastyPlayTests(unittest.TestCase):
                         ):
                             self.assertIn(hsv, at.attrib)
 
-                with urllib.request.urlopen(f"{base}/arena_teams_data/10001/player.xml", timeout=5) as resp:
-                    self.assertEqual(resp.status, 200)
-                    raw = resp.read()
-                    self.assertLess(len(raw), 8192)
-                    root = parse_xml(raw)
-                    self.assertEqual(root.find("./status/id").text, "0")
-                    self.assertIsNotNone(root.find("./response/arena_players"))
+                for ppath in ("/arena_teams_data/10001/player.xml", "/player.xml"):
+                    with urllib.request.urlopen(f"{base}{ppath}", timeout=5) as resp:
+                        self.assertEqual(resp.status, 200)
+                        raw = resp.read()
+                        self.assertLess(len(raw), 8192)
+                        root = parse_xml(raw)
+                        self.assertEqual(root.find("./status/id").text, "0")
+                        self.assertIsNotNone(root.find("./response/arena_players"))
 
                 # XI CPU team default logo returns 200 with ETag, decompresses to 36084B (0x8CF4), and honors 304
                 with urllib.request.urlopen(f"{base}/arena_teams_data/20001/logo0.bin", timeout=5) as resp:
@@ -3017,6 +3018,275 @@ class DiamondDynastyAuditFixTests(unittest.TestCase):
                 self.assertGreater(len(mv_leg), 0)
                 for item in mv_leg:
                     self.assertTrue(item.attrib.get("i_am_legend") == "true" or item.attrib.get("rarity_id") == "5")
+
+    def test_step2_2015_player_stats_summary_boxscore_and_difficulty_picks(self):
+        import random
+
+        content_dir = Path(__file__).resolve().parent / "content"
+        zip_path = content_dir / "live_roster.zip"
+        rosters = RosterStore(content_dir) if zip_path.is_file() else RosterStore()
+        roster = rosters.load_players() if zip_path.is_file() else None
+
+        with tempfile.TemporaryDirectory() as tmp:
+            prof = LocalProfile.from_name(tmp, "step2_test", online_id="PS3Player", roster_players=roster)
+            prof.data["team"]["created"] = True
+            prof.data["team"]["name"] = "Step Two Squad"
+            prof.data["inventory"]["7001"] = {
+                "id": 7001, "item_id": 7001, "type_id": 0, "roster_player_id": 7001,
+                "name": "John Doe", "first_name": "John", "last_name": "Doe",
+                "position": "CF", "is_pitcher": 0, "ovr": 84, "rank": 84, "rarity_id": 2,
+                "team_id": 2, "mlb_team_id": 2, "original_team_id": 2,
+                "season_2014": {"ab": 400, "h": 110, "hr": 15, "rbi": 60, "sb": 10, "so": 80, "avg": ".275"},
+                "career_stats": {"ab": 1000, "h": 280, "hr": 40, "rbi": 150, "sb": 20, "so": 200, "avg": ".280"},
+            }
+            prof.data["inventory"]["7002"] = {
+                "id": 7002, "item_id": 7002, "type_id": 0, "roster_player_id": 7002,
+                "name": "Ivan Nova", "first_name": "Ivan", "last_name": "Nova",
+                "position": "P", "role": "SP", "is_pitcher": 1, "ovr": 80, "rank": 80, "rarity_id": 2,
+                "team_id": 2, "mlb_team_id": 2, "original_team_id": 2,
+                "season_2014": {"w": 10, "l": 7, "er": 50, "so": 110, "sv": 0, "ip_thirds": 300, "ip": "100.0", "era": "4.50"},
+                "career_stats": {"w": 40, "l": 30, "er": 200, "so": 400, "sv": 0, "ip_thirds": 1200, "ip": "400.0", "era": "4.50"},
+            }
+            prof.data["squad"]["lineup"][0] = 7001
+            prof.data["squad"]["starters"][0] = 7002
+            prof.save()
+            router = Router(prof, rosters, 10215)
+
+            gid = parse_xml(router.dispatch(
+                "game_player.create_game_and_join_server_cpu",
+                {"game[host_player_id]": "10001", "game[remote_player_id]": "0", "game[remote_team_id]": "6", "game[game_type]": "ARENA"},
+                {},
+            )[0]).find("./response/game").attrib["id"]
+            router.dispatch(
+                "game_player.post_stats",
+                {
+                    "game_id": gid,
+                    "stats[b_runs]": "3", "stats[opp_b_runs]": "1",
+                    "stats[b_hits]": "7", "stats[opp_b_hits]": "4",
+                    "stats[f_errors]": "0", "stats[opp_f_errors]": "1",
+                    "stats[innings_played]": "9", "stats[is_complete]": "true",
+                    "stats[win_p_name]": "Ivan Nova",
+                    "stats[lose_p_name]": "Gavin Floyd",
+                },
+                {},
+            )
+            router.dispatch(
+                "arena_player.update_stats",
+                {"game_id": gid, "home_team": "10001", "away_team": "6", "cpu_team": "6", "skill_level": "5", "home_won": "true", "inning": "9"},
+                {},
+            )
+
+            box_payload = json.dumps([
+                {
+                    "innings": [
+                        {"inning": 1, "home": 2, "away": 0},
+                        {"inning": 2, "home": 0, "away": 0},
+                        {"inning": 3, "home": 0, "away": 1},
+                        {"inning": 4, "home": 0, "away": 0},
+                        {"inning": 5, "home": 1, "away": 0},
+                        {"inning": 6, "home": 0, "away": 0},
+                        {"inning": 7, "home": 0, "away": 0},
+                        {"inning": 8, "home": 0, "away": 0},
+                        {"inning": 9, "home": 0, "away": 0},
+                    ],
+                    "home": {"runs": 3, "hits": 7, "errors": 0},
+                    "away": {"runs": 1, "hits": 4, "errors": 1},
+                },
+                {
+                    "team": {
+                        "team_id": 6,
+                        "team_name": "Indians",
+                        "batting_stats": [{"player_name": "M. Brantley", "ab": 4, "r": 1, "h": 1, "rbi": 1, "bb": 0, "so": 1}],
+                        "pitching_stats": [{"player_name": "G. Floyd", "ip": "8.0", "r": 3, "h": 7, "er": 3, "bb": 1, "so": 6}],
+                    }
+                },
+                {
+                    "team": {
+                        "team_id": 10001,
+                        "team_name": "Step Two Squad",
+                        "batting_stats": [{"player_name": "J. Doe", "ab": 4, "r": 2, "h": 3, "rbi": 3, "bb": 0, "so": 1}],
+                        "pitching_stats": [{"player_name": "I. Nova", "ip": "9.0", "r": 1, "h": 4, "er": 1, "bb": 1, "so": 9}],
+                        "highlights": [
+                            {"highlight": "HR", "players": "J. Doe (2)"},
+                            {"highlight": "SB", "players": "J. Doe"},
+                        ],
+                    }
+                },
+            ])
+            router.dispatch("game_log.create", {"game_id": gid, "log_data": "Final: 3-1", "boxscore": box_payload}, {})
+            # Idempotent replay must NOT double count 2015 stats
+            router.dispatch("game_log.create", {"game_id": gid, "log_data": "Final: 3-1", "boxscore": box_payload}, {})
+
+            h_s15 = prof.data["inventory"]["7001"]["season_2015"]
+            self.assertEqual((h_s15["ab"], h_s15["h"], h_s15["hr"], h_s15["rbi"], h_s15["sb"], h_s15["so"], h_s15["avg"]), (4, 3, 2, 3, 1, 1, ".750"))
+            p_s15 = prof.data["inventory"]["7002"]["season_2015"]
+            self.assertEqual((p_s15["w"], p_s15["l"], p_s15["er"], p_s15["so"], p_s15["ip"], p_s15["era"]), (1, 0, 1, 9, "9.0", "1.00"))
+
+            # PlayerCard shows real 2015 row and updated CAR totals
+            h_card = parse_xml(router.dispatch("arena_player.view_card", {"id": "7001"}, {})[0]).find("./response/statgrid")
+            cols_h = {c.attrib["header"]: {s.attrib["name"]: s.attrib["value"] for s in c.findall("./stat")} for c in h_card.findall("./statcol")}
+            self.assertEqual(cols_h["AVG"]["2015 AVG"], ".750")
+            self.assertEqual(cols_h["HR"]["2015 HR"], "2")
+            self.assertEqual(cols_h["HR"]["CAR HR"], "42")
+            self.assertEqual(cols_h["AB"]["CAR AB"], "1004")
+
+            p_card = parse_xml(router.dispatch("arena_player.view_card", {"id": "7002"}, {})[0]).find("./response/statgrid")
+            cols_p = {c.attrib["header"]: {s.attrib["name"]: s.attrib["value"] for s in c.findall("./stat")} for c in p_card.findall("./statcol")}
+            self.assertEqual(cols_p["W"]["2015 W"], "1")
+            self.assertEqual(cols_p["SO"]["2015 SO"], "9")
+            self.assertEqual(cols_p["IP"]["2015 IP"], "9.0")
+            self.assertEqual(cols_p["W"]["CAR W"], "41")
+            self.assertEqual(cols_p["SO"]["CAR SO"], "409")
+
+            # arena_team.view emits slot 0: for C++ hook
+            ap_map = {el.attrib["id"]: el.attrib for el in parse_xml(router.dispatch("arena_team.view", {}, {})[0]).findall("./response/arena_players/arena_player")}
+            self.assertTrue(ap_map["7001"]["career_stats"].startswith("0:4,3,2,3,1,1|"))
+            self.assertTrue(ap_map["7002"]["career_stats"].startswith("0:1,27,1,0,0,9|"))
+
+            # Real linescore, winning/losing pitcher stats, and POTG in summary & history
+            summ = parse_xml(router.dispatch("arena_game.summary", {"game_id": gid}, {})[0]).find("./response/arena_game_summary")
+            inns = {int(el.attrib["inning"]): (int(el.attrib["away"]), int(el.attrib["home"])) for el in summ.findall("./linescore/inning")}
+            self.assertEqual(inns[1], (0, 2))
+            self.assertEqual(inns[2], (0, 0))
+            self.assertEqual(inns[3], (1, 0))
+            self.assertEqual(inns[5], (0, 1))
+            wp = summ.find("./winning_pitcher")
+            self.assertEqual((wp.attrib["first_name"], wp.attrib["last_name"]), ("Ivan", "Nova"))
+            self.assertEqual((wp.attrib["stat1_name"], wp.attrib["stat1_val"], wp.attrib["stat4_name"], wp.attrib["stat4_val"]), ("IP", "9.0", "SO", "9"))
+            lp = summ.find("./losing_pitcher")
+            self.assertEqual((lp.attrib["first_name"], lp.attrib["last_name"]), ("Gavin", "Floyd"))
+            self.assertEqual((lp.attrib["stat1_name"], lp.attrib["stat1_val"], lp.attrib["stat4_name"], lp.attrib["stat4_val"]), ("IP", "8.0", "SO", "6"))
+            potg = summ.find("./potg")
+            self.assertEqual((potg.attrib["first_name"], potg.attrib["last_name"]), ("John", "Doe"))
+            self.assertEqual((potg.attrib["stat3_name"], potg.attrib["stat3_val"]), ("HR", "2"))
+
+            hist_g = next(el for el in parse_xml(router.dispatch("game_archive.history", {"game_type": "ALL", "page": "1"}, {})[0]).findall("./response/games/game") if el.attrib["id"] == gid)
+            self.assertEqual(hist_g.attrib["home_runs_1"], "2")
+            self.assertEqual(hist_g.attrib["home_runs_2"], "0")
+            self.assertEqual(hist_g.attrib["home_runs_5"], "1")
+            self.assertEqual(hist_g.attrib["away_runs_3"], "1")
+
+            # Difficulty-weighted postgame picks: Legend win yields better avg rarity than Rookie win or Legend loss
+            pool = roster if roster else [
+                {"id": 8000 + i, "roster_player_id": 8000 + i, "first_name": "P", "last_name": str(i),
+                 "position": "CF", "is_pitcher": 0, "ovr": 65 + r * 8, "rarity_id": r, "team_id": 1}
+                for r in range(5) for i in range(r * 20, r * 20 + 20)
+            ]
+            def _avg_rar(skill, won):
+                rng = random.Random(42)
+                total_r = 0
+                trials = 10
+                for _ in range(trials):
+                    cands, _w, _l = prof.create_postgame_picks(pool, skill_level=skill, won=won, rng=rng)
+                    total_r += sum(int(c.get("rarity_id", 0)) for c in cands)
+                return total_r / (trials * 10)
+
+            avg_rookie = _avg_rar("1", True)
+            avg_legend_win = _avg_rar("5", True)
+            avg_legend_loss = _avg_rar("5", False)
+            self.assertGreater(avg_legend_win, avg_rookie)
+            self.assertGreater(avg_legend_win, avg_legend_loss)
+
+    def test_real_game_100014_boxscore_format(self):
+        content_dir = Path(__file__).resolve().parent / "content"
+        zip_path = content_dir / "live_roster.zip"
+        rosters = RosterStore(content_dir) if zip_path.is_file() else RosterStore()
+        roster = rosters.load_players() if zip_path.is_file() else None
+
+        with tempfile.TemporaryDirectory() as tmp:
+            prof = LocalProfile.from_name(tmp, "real_100014", online_id="PS3Player", roster_players=roster)
+            prof.data["team"]["created"] = True
+            prof.data["team"]["name"] = "Holys"
+            prof.data["inventory"]["3897"] = {"id": 3897, "item_id": 3897, "type_id": 0, "roster_player_id": 3897, "name": "Troy Tulowitzki", "first_name": "Troy", "last_name": "Tulowitzki", "position": "SS", "is_pitcher": 0, "ovr": 96, "rank": 96, "rarity_id": 4, "team_id": 26, "mlb_team_id": 26}
+            prof.data["inventory"]["14452"] = {"id": 14452, "item_id": 14452, "type_id": 0, "roster_player_id": 14452, "name": "Lucas Duda", "first_name": "Lucas", "last_name": "Duda", "position": "1B", "is_pitcher": 0, "ovr": 76, "rank": 76, "rarity_id": 1, "team_id": 18, "mlb_team_id": 18}
+            prof.data["inventory"]["14581"] = {"id": 14581, "item_id": 14581, "type_id": 0, "roster_player_id": 14581, "name": "Jason Kipnis", "first_name": "Jason", "last_name": "Kipnis", "position": "2B", "is_pitcher": 0, "ovr": 82, "rank": 82, "rarity_id": 2, "team_id": 6, "mlb_team_id": 6}
+            prof.data["inventory"]["15512"] = {"id": 15512, "item_id": 15512, "type_id": 0, "roster_player_id": 15512, "name": "Tyler Matzek", "first_name": "Tyler", "last_name": "Matzek", "position": "P", "role": "SP", "is_pitcher": 1, "ovr": 76, "rank": 76, "rarity_id": 1, "team_id": 26, "mlb_team_id": 26}
+            prof.data["squad"]["lineup"] = [3897, 14452, 14581]
+            prof.data["squad"]["starters"] = [15512]
+            prof.save()
+            router = Router(prof, rosters, 10215)
+
+            gid = parse_xml(router.dispatch(
+                "game_player.create_game_and_join_server",
+                {"game[host_player_id]": "10001", "game[host_team_id]": "1", "game[remote_player_id]": "0", "game[remote_team_id]": "0", "game[game_type]": "ARENA"},
+                {},
+            )[0]).find("./response/game").attrib["id"]
+            router.dispatch(
+                "game_player.post_stats",
+                {
+                    "game_id": gid,
+                    "stats[b_runs]": "0", "stats[opp_b_runs]": "3",
+                    "stats[b_hits]": "0", "stats[opp_b_hits]": "3",
+                    "stats[innings_played]": "2", "stats[is_complete]": "false",
+                    "stats[win_p_name]": "Chris Tillman", "stats[lose_p_name]": "Tyler Matzek",
+                },
+                {},
+            )
+            router.dispatch(
+                "arena_player.update_stats",
+                {
+                    "game_id": gid, "home_team": "10001", "away_team": "0", "cpu_team": "0",
+                    "home_won": "false", "inning": "2", "skill_level": "1",
+                    "arena_line_score": "0,0|3,0", "pog": "Machado", "complete": "false",
+                    "arena_player_stats": "raw_stats_sample",
+                },
+                {},
+            )
+
+            real_box = json.dumps([
+                {"team": {
+                    "player_id": 10001, "team_id": 10001, "team_name": "Holys",
+                    "batting_stats": [
+                        {"player_name": "Tulowitzki, SS", "ab": 1, "r": 0, "h": 0, "rbi": 0, "bb": 0, "so": 0, "hr": 0, "sb": 0},
+                        {"player_name": "Duda, 1B", "ab": 1, "r": 0, "h": 0, "rbi": 0, "bb": 0, "so": 1, "hr": 0, "sb": 0},
+                        {"player_name": "Kipnis, 2B", "ab": 1, "r": 0, "h": 0, "rbi": 0, "bb": 0, "so": 0, "hr": 0, "sb": 0},
+                    ],
+                    "pitching_stats": [
+                        {"player_name": "T. Matzek (L)", "ip": 1.0, "r": 3, "h": 3, "er": 3, "bb": 1, "so": 1, "win": 0, "loss": 1, "save": 0},
+                    ],
+                }},
+                {"team": {
+                    "player_id": 0, "team_id": 0, "team_name": "Orioles",
+                    "batting_stats": [
+                        {"player_name": "Machado, 3B", "ab": 1, "r": 1, "h": 1, "rbi": 2, "bb": 0, "so": 0, "hr": 0, "sb": 0},
+                        {"player_name": "Pearce, RF", "ab": 1, "r": 0, "h": 1, "rbi": 0, "bb": 0, "so": 0, "hr": 0, "sb": 0},
+                    ],
+                    "pitching_stats": [
+                        {"player_name": "C. Tillman (W)", "ip": 1.0, "r": 0, "h": 0, "er": 0, "bb": 0, "so": 1, "win": 1, "loss": 0, "save": 0},
+                    ],
+                }},
+            ])
+            router.dispatch("game_log.create", {"game_id": gid, "log_data": "Inning 2", "boxscore": real_box}, {})
+
+            self.assertEqual(prof.data["inventory"]["3897"]["season_2015"]["ab"], 1)
+            self.assertEqual(prof.data["inventory"]["14452"]["season_2015"]["ab"], 1)
+            self.assertEqual(prof.data["inventory"]["14452"]["season_2015"]["so"], 1)
+            self.assertEqual(prof.data["inventory"]["14581"]["season_2015"]["ab"], 1)
+            ms = prof.data["inventory"]["15512"]["season_2015"]
+            self.assertEqual((ms["ip"], ms["er"], ms["l"], ms["so"], ms["era"]), ("1.0", 3, 1, 1, "27.00"))
+            self.assertEqual(prof.data["game_logs"][gid]["arena_player_stats"], "raw_stats_sample")
+
+            summ = parse_xml(router.dispatch("arena_game.summary", {"id": gid}, {})[0]).find("./response/arena_game_summary")
+            wp = summ.find("./winning_pitcher")
+            self.assertEqual((wp.attrib["first_name"], wp.attrib["last_name"]), ("Chris", "Tillman"))
+            self.assertEqual((wp.attrib["stat1_val"], wp.attrib["stat4_val"]), ("1.0", "1"))
+            lp = summ.find("./losing_pitcher")
+            self.assertEqual((lp.attrib["first_name"], lp.attrib["last_name"]), ("Tyler", "Matzek"))
+            self.assertEqual((lp.attrib["stat1_val"], lp.attrib["stat3_val"], lp.attrib["stat4_val"]), ("1.0", "3", "1"))
+            potg = summ.find("./potg")
+            if roster:
+                self.assertEqual((potg.attrib["first_name"], potg.attrib["last_name"]), ("Manny", "Machado"))
+            else:
+                self.assertEqual((potg.attrib["first_name"], potg.attrib["last_name"]), ("", "Machado"))
+
+            # Verify backfill migration recovers stats when a legacy run had player_stats_applied=True & 0 matches
+            for cid in ("3897", "14452", "14581", "15512"):
+                prof.data["inventory"][cid].pop("season_2015", None)
+            prof.data["games"][-1]["player_stats_applied"] = True
+            prof.save()
+            reloaded = LocalProfile.from_name(tmp, "real_100014", online_id="PS3Player", roster_players=roster)
+            self.assertEqual(reloaded.data["inventory"]["14452"]["season_2015"]["so"], 1)
+            self.assertEqual(reloaded.data["inventory"]["15512"]["season_2015"]["l"], 1)
 
 
 if __name__ == "__main__":

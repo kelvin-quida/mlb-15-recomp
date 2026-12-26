@@ -782,6 +782,78 @@ def _roll_real_pack_cards(roster_players, mode="standard", count=6):
     return out
 
 
+def _resolve_skill_tier(skill_level):
+    """Resolve 1-based difficulty index ('1'..'5') or tier name to a VSCPU_SKILL_LEVELS entry."""
+    if skill_level is not None:
+        raw = str(skill_level).strip()
+        if raw.isdigit():
+            idx = int(raw) - 1
+            if 0 <= idx < len(VSCPU_SKILL_LEVELS):
+                return VSCPU_SKILL_LEVELS[idx]
+        low = raw.lower()
+        for tier in VSCPU_SKILL_LEVELS:
+            if tier["name"].lower() == low:
+                return tier
+    return VSCPU_SKILL_LEVELS[1]
+
+
+def _roll_weighted_postgame_cards(roster_players, tier, *, won=True, count=10, rng=None):
+    """Roll unique postgame pick cards using difficulty tier rarity weights."""
+    rng = rng or random.SystemRandom()
+    if not roster_players:
+        return []
+    common_w = int(tier.get("common", 50))
+    bronze_w = int(tier.get("bronze", 32))
+    silver_w = int(tier.get("silver", 13))
+    gold_w = int(tier.get("gold", 4))
+    diamond_w = int(tier.get("diamond", 1))
+    if not won:
+        lost_gold = gold_w - (gold_w // 2)
+        lost_dia = diamond_w - (diamond_w // 2)
+        gold_w //= 2
+        diamond_w //= 2
+        common_w += lost_gold
+        bronze_w += lost_dia
+    weights = (common_w, bronze_w, silver_w, gold_w, diamond_w)
+    buckets = {r: [] for r in range(5)}
+    for p in roster_players:
+        r = max(0, min(4, int(p.get("rarity_id", 0))))
+        buckets[r].append(p)
+
+    out = []
+    used_ids = set()
+    total_w = sum(weights)
+    for _ in range(count):
+        if total_w > 0:
+            roll = rng.uniform(0, total_w)
+            acc = 0.0
+            want_r = 0
+            for r_idx, w in enumerate(weights):
+                acc += w
+                if roll <= acc:
+                    want_r = r_idx
+                    break
+        else:
+            want_r = 0
+
+        chosen = None
+        for dist in range(5):
+            order = (want_r,) if dist == 0 else (want_r - dist, want_r + dist)
+            for cand_r in order:
+                if 0 <= cand_r <= 4:
+                    avail = [p for p in buckets[cand_r] if p["id"] not in used_ids]
+                    if avail:
+                        chosen = rng.choice(avail)
+                        break
+            if chosen is not None:
+                break
+        if chosen is None:
+            chosen = rng.choice(roster_players)
+        used_ids.add(chosen["id"])
+        out.append(_card_from_roster_player(chosen))
+    return out
+
+
 def default_pack_pool(next_id, mode="standard", count=6):
     """Generate fictional player cards for a local pack or reward pool."""
     firsts = ("Leo", "Max", "Nico", "Troy", "Zane", "Reid", "Eli", "Gabe", "Hector", "Rico")
@@ -1090,6 +1162,19 @@ class LocalProfile:
             team["secondary_hue"], team["secondary_saturation"], team["secondary_brightness"] = _hsv_to_ps3(0, 0, 95)
             team["tertiary_hue"], team["tertiary_saturation"], team["tertiary_brightness"] = _hsv_to_ps3(35, 90, 85)
             changed = True
+        # Backfill season_2015 from saved boxscores if an earlier run marked player_stats_applied with 0 matches.
+        inv = self.data.get("inventory", {}) or {}
+        game_logs = self.data.get("game_logs", {}) or {}
+        if game_logs and not any(c.get("season_2015") for c in inv.values() if isinstance(c, dict)):
+            for g in self.data.get("games", []):
+                if not isinstance(g, dict):
+                    continue
+                gid_str = str(g.get("id", ""))
+                if g.get("has_boxscore") and gid_str in game_logs:
+                    g["player_stats_applied"] = False
+                    parsed_box = _parse_saved_boxscore(self, g)
+                    if _apply_boxscore_player_stats(self, g, parsed_box):
+                        changed = True
         return changed
 
     @classmethod
@@ -1341,14 +1426,17 @@ class LocalProfile:
         self.save()
         return pulled
 
-    def create_postgame_picks(self, roster_players=None):
+    def create_postgame_picks(self, roster_players=None, *, skill_level=None, won=True, rng=None):
+        rng = rng or random.SystemRandom()
         if roster_players:
-            candidates = _roll_real_pack_cards(roster_players, mode="standard", count=10)
+            tier = _resolve_skill_tier(skill_level)
+            candidates = _roll_weighted_postgame_cards(
+                roster_players, tier, won=won, count=10, rng=rng
+            )
         else:
             next_id = int(self.data.get("next_item_id", 5000))
             candidates = default_pack_pool(next_id, mode="standard", count=10)
             self.data["next_item_id"] = next_id + len(candidates)
-        rng = random.SystemRandom()
         winner_idx = rng.randrange(len(candidates))
         other_idxs = [i for i in range(len(candidates)) if i != winner_idx]
         last_idx = rng.choice(other_idxs) if other_idxs else winner_idx
@@ -3539,7 +3627,622 @@ def _resolve_summary_team_ids(profile, g):
     return home_id, away_id
 
 
-def _game_summary_xml(profile, game_entry=None):
+_BOXSCORE_POS_TOKENS = frozenset({
+    "P", "SP", "RP", "CP", "C", "1B", "2B", "3B", "SS", "LF", "CF", "RF",
+    "DH", "PH", "PR", "IF", "OF", "UT", "UTIL",
+})
+
+
+def _clean_boxscore_name(raw_name):
+    """Strip decision tags like '(W)'/'(L)' and trailing position suffixes like ', SS'."""
+    text = re.sub(r"\s+", " ", str(raw_name or "").strip())
+    if not text:
+        return "", ""
+    # Strip trailing parenthetical decision/note tags: "(W)", "(L)", "(S)", "(W, 1-0)", etc.
+    text = re.sub(r"\s*\([^)]*\)\s*$", "", text).strip()
+    pos_hint = ""
+    m = re.match(r"^(.*?),\s*([A-Za-z0-9]{1,4})$", text)
+    if m and m.group(2).upper() in _BOXSCORE_POS_TOKENS:
+        text = m.group(1).strip()
+        pos_hint = m.group(2).upper()
+    return text, pos_hint
+
+
+def _normalize_name_key(name):
+    return re.sub(r"\s+", " ", str(name or "").strip()).lower()
+
+
+def _split_display_name(raw_name):
+    cleaned, _pos = _clean_boxscore_name(raw_name)
+    if not cleaned:
+        return "", ""
+    parts = cleaned.split(" ", 1)
+    if len(parts) == 1:
+        return "", parts[0]
+    return parts[0], parts[1]
+
+
+def _names_match(name_a, name_b):
+    clean_a, _ = _clean_boxscore_name(name_a)
+    clean_b, _ = _clean_boxscore_name(name_b)
+    na = _normalize_name_key(clean_a)
+    nb = _normalize_name_key(clean_b)
+    if not na or not nb:
+        return False
+    if na == nb:
+        return True
+    pa = na.split(" ", 1)
+    pb = nb.split(" ", 1)
+    if len(pa) == 2 and len(pb) == 2:
+        la = pa[1]
+        lb = pb[1]
+        fa = pa[0].replace(".", "")
+        fb = pb[0].replace(".", "")
+        if la == lb and fa and fb and fa[0] == fb[0]:
+            if len(pa[0].rstrip(".")) == 1 or len(pb[0].rstrip(".")) == 1 or "." in pa[0] or "." in pb[0]:
+                return True
+    elif len(pa) == 1 and len(pb) == 2:
+        return pa[0] == pb[1]
+    elif len(pb) == 1 and len(pa) == 2:
+        return pb[0] == pa[1]
+    return False
+
+
+def _card_matches_pos_hint(card, pos_hint):
+    if not pos_hint:
+        return False
+    if pos_hint in ("P", "SP", "RP", "CP"):
+        return bool(_is_pitcher_card(card))
+    if pos_hint in ("PH", "PR", "DH", "UT", "UTIL"):
+        return not bool(_is_pitcher_card(card))
+    return _card_matches_pos_filter(card, pos_hint)
+
+
+def _match_owned_card_by_name(profile, raw_name, prefer_pitcher=None):
+    cleaned, pos_hint = _clean_boxscore_name(raw_name)
+    target = _normalize_name_key(cleaned)
+    if not target:
+        return None
+    if prefer_pitcher is None and pos_hint in ("P", "SP", "RP", "CP"):
+        prefer_pitcher = True
+    inv = profile.data.get("inventory", {})
+    squad_ids = _in_squad_ids(profile)
+
+    pool = []
+    for cid_str, card in inv.items():
+        if not isinstance(card, dict):
+            continue
+        is_sq = 0 if int(cid_str) in squad_ids else 1
+        is_pit = bool(_is_pitcher_card(card))
+        pit_rank = 0 if (prefer_pitcher is None or is_pit == prefer_pitcher) else 1
+        pos_rank = 0 if (not pos_hint or _card_matches_pos_hint(card, pos_hint)) else 1
+        pool.append((is_sq, pit_rank, pos_rank, card))
+
+    dd_plr = profile.data.get("dd_player")
+    if isinstance(dd_plr, dict) and str(dd_plr.get("id", "")) not in inv:
+        is_pit = bool(_is_pitcher_card(dd_plr))
+        pit_rank = 0 if (prefer_pitcher is None or is_pit == prefer_pitcher) else 1
+        pos_rank = 0 if (not pos_hint or _card_matches_pos_hint(dd_plr, pos_hint)) else 1
+        pool.append((1, pit_rank, pos_rank, dd_plr))
+
+    pool.sort(key=lambda item: (item[0], item[1], item[2]))
+
+    def _card_full(c):
+        full = _normalize_name_key(c.get("name"))
+        if full:
+            return full
+        return _normalize_name_key(f"{c.get('first_name', '')} {c.get('last_name', '')}")
+
+    # 1. Exact full-name match (respecting squad, prefer_pitcher, pos_hint)
+    for allow_other_role in (False, True):
+        for _sq, pit_rank, _pos_rank, card in pool:
+            if not allow_other_role and pit_rank != 0:
+                continue
+            if _card_full(card) == target:
+                return card
+
+    # 2. Initial + last name match (e.g. "T. Matzek (L)" / "I. Nova" / "J.D. Martinez")
+    parts = target.split(" ", 1)
+    if len(parts) == 2:
+        t_first_clean = parts[0].replace(".", "")
+        t_last = parts[1]
+        if t_first_clean and t_last:
+            for allow_other_role in (False, True):
+                matches = []
+                for _sq, pit_rank, _pos_rank, card in pool:
+                    if not allow_other_role and pit_rank != 0:
+                        continue
+                    c_first = _normalize_name_key(card.get("first_name")).replace(".", "")
+                    c_last = _normalize_name_key(card.get("last_name"))
+                    if not c_first or not c_last:
+                        cf, cl = _split_display_name(_card_full(card))
+                        c_first = cf.replace(".", "")
+                        c_last = cl
+                    if c_last == t_last and c_first and c_first[0] == t_first_clean[0]:
+                        matches.append(card)
+                if matches:
+                    return matches[0]
+
+    # 3. Last-name-only match (real MLB 15 boxscores emit "Tulowitzki, SS", "Duda, 1B", etc.)
+    for allow_other_role in (False, True):
+        for scope_sq_only in (True, False):
+            last_matches = []
+            for is_sq, pit_rank, pos_rank, card in pool:
+                if scope_sq_only and is_sq != 0:
+                    continue
+                if not allow_other_role and pit_rank != 0:
+                    continue
+                c_last = _normalize_name_key(card.get("last_name"))
+                if not c_last:
+                    _, c_last = _split_display_name(_card_full(card))
+                if c_last == target:
+                    last_matches.append((pos_rank, card))
+            if not last_matches:
+                continue
+            if len(last_matches) == 1:
+                return last_matches[0][1]
+            if pos_hint:
+                exact_pos = [c for pr, c in last_matches if pr == 0]
+                if len(exact_pos) == 1:
+                    return exact_pos[0]
+            if scope_sq_only:
+                # Multiple active-squad players with same last name; avoid guessing wrong one.
+                return None
+    return None
+
+
+def _match_roster_player_by_name(roster_players, raw_name, team_id=None, prefer_pitcher=None):
+    """Resolve a boxscore name (e.g. 'C. Tillman (W)', 'Machado, 3B') against live_roster."""
+    if not roster_players:
+        return None
+    cleaned, pos_hint = _clean_boxscore_name(raw_name)
+    target = _normalize_name_key(cleaned)
+    if not target:
+        return None
+    if prefer_pitcher is None and pos_hint in ("P", "SP", "RP", "CP"):
+        prefer_pitcher = True
+
+    cands = []
+    for p in roster_players:
+        if not isinstance(p, dict):
+            continue
+        p_tid = int(p.get("mlb_team_id", p.get("team_id", -1)))
+        tid_rank = 0 if (team_id is None or p_tid == int(team_id)) else 1
+        pit_rank = 0 if (prefer_pitcher is None or bool(_is_pitcher_card(p)) == prefer_pitcher) else 1
+        pos_rank = 0 if (not pos_hint or _card_matches_pos_hint(p, pos_hint)) else 1
+        cands.append((tid_rank, pit_rank, pos_rank, -int(p.get("ovr", 0)), p))
+
+    cands.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
+
+    def _p_full(p):
+        full = _normalize_name_key(p.get("name"))
+        if full:
+            return full
+        return _normalize_name_key(f"{p.get('first_name', '')} {p.get('last_name', '')}")
+
+    # 1. Exact full name
+    for tid_only in (True, False):
+        for tid_rank, pit_rank, _pos_rank, _neg_ovr, p in cands:
+            if tid_only and tid_rank != 0:
+                continue
+            if _p_full(p) == target:
+                return p
+
+    # 2. Initial + last name (e.g. "C. Tillman")
+    parts = target.split(" ", 1)
+    if len(parts) == 2:
+        t_first_clean = parts[0].replace(".", "")
+        t_last = parts[1]
+        if t_first_clean and t_last:
+            for tid_only in (True, False):
+                for allow_other_role in (False, True):
+                    matches = []
+                    for tid_rank, pit_rank, _pos_rank, _neg_ovr, p in cands:
+                        if tid_only and tid_rank != 0:
+                            continue
+                        if not allow_other_role and pit_rank != 0:
+                            continue
+                        p_first = _normalize_name_key(p.get("first_name")).replace(".", "")
+                        p_last = _normalize_name_key(p.get("last_name"))
+                        if p_last == t_last and p_first and p_first[0] == t_first_clean[0]:
+                            matches.append(p)
+                    if matches:
+                        return matches[0]
+
+    # 3. Last-name-only (prefer matching team_id + pos_hint)
+    for tid_only in (True, False):
+        matches = []
+        for tid_rank, pit_rank, pos_rank, _neg_ovr, p in cands:
+            if tid_only and tid_rank != 0:
+                continue
+            if pit_rank != 0:
+                continue
+            p_last = _normalize_name_key(p.get("last_name"))
+            if p_last == target:
+                matches.append((pos_rank, p))
+        if matches:
+            if pos_hint:
+                exact_pos = [p for pr, p in matches if pr == 0]
+                if exact_pos:
+                    return exact_pos[0]
+            if len(matches) == 1 or (tid_only and team_id is not None):
+                return matches[0][1]
+    return None
+
+
+def _parse_highlight_counts(highlights, wanted_types=("HR", "SB")):
+    want = {t.upper() for t in wanted_types}
+    out = {t: {} for t in want}
+    if not isinstance(highlights, list):
+        return out
+    for entry in highlights:
+        if not isinstance(entry, dict):
+            continue
+        htype = str(entry.get("highlight") or "").strip().upper()
+        if htype not in want:
+            continue
+        raw_players = str(entry.get("players") or "").strip()
+        if not raw_players:
+            continue
+        for token in raw_players.split(","):
+            tok = token.strip()
+            if not tok:
+                continue
+            m = re.match(r"^(.*?)\s*\((\d+)\)\s*$", tok)
+            if m:
+                pname = m.group(1).strip()
+                cnt = max(0, int(m.group(2)))
+            else:
+                pname = tok
+                cnt = 1
+            if pname and cnt > 0:
+                out[htype][pname] = out[htype].get(pname, 0) + cnt
+    return out
+
+
+def _parse_saved_boxscore(profile, game_entry):
+    g = game_entry or {}
+    gid = int(g.get("id", 0) or 0)
+    if not gid:
+        return None
+    saved = (profile.data.get("game_logs") or {}).get(str(gid))
+    if not isinstance(saved, dict):
+        return None
+    boxscore_raw = str(saved.get("boxscore_raw") or "").strip()
+    if not boxscore_raw:
+        return None
+
+    home_id, away_id = _resolve_summary_team_ids(profile, g)
+    away_dict = {}
+    home_dict = {}
+    away_r = []
+    home_r = []
+    linescore_obj = None
+
+    if boxscore_raw.startswith("<"):
+        try:
+            root = ET.fromstring(boxscore_raw)
+            box_el = root if root.tag == "boxscore" else root.find(".//boxscore")
+            if box_el is not None:
+                team_els = box_el.findall("./team")
+                parsed_teams = []
+                for t_el in team_els[:2]:
+                    ls_el = t_el.find("./linescore")
+                    box_r_vals = []
+                    if ls_el is not None and ls_el.attrib.get("box_r"):
+                        box_r_vals = [bounded_int(x, 0, minimum=0) for x in ls_el.attrib["box_r"].split(",") if x.strip() != ""]
+                    bat_list = [dict(b.attrib) for b in t_el.findall("./batting_stats/batting_stat")]
+                    pit_list = [dict(p.attrib) for p in t_el.findall("./pitching_stats/pitching_stat")]
+                    hl_list = [dict(h.attrib) for h in t_el.findall("./highlights/highlight")]
+                    parsed_teams.append({
+                        "team_name": t_el.attrib.get("team_name", ""),
+                        "team_id": bounded_int(t_el.attrib.get("team_id", -1), -1),
+                        "box_r": box_r_vals,
+                        "batting_stats": bat_list,
+                        "pitching_stats": pit_list,
+                        "highlights": hl_list,
+                    })
+                if len(parsed_teams) >= 2:
+                    away_dict, home_dict = parsed_teams[0], parsed_teams[1]
+                    if parsed_teams[0]["team_id"] == home_id and parsed_teams[1]["team_id"] != home_id:
+                        away_dict, home_dict = parsed_teams[1], parsed_teams[0]
+                    away_r = list(away_dict.get("box_r") or [])
+                    home_r = list(home_dict.get("box_r") or [])
+                elif len(parsed_teams) == 1:
+                    away_dict = parsed_teams[0]
+                    away_r = list(away_dict.get("box_r") or [])
+        except ET.ParseError:
+            return None
+        return {
+            "away_dict": away_dict,
+            "home_dict": home_dict,
+            "away_r": away_r,
+            "home_r": home_r,
+            "linescore_obj": None,
+        }
+
+    teams_parsed = []
+    for obj in _parse_lenient_json_objects(boxscore_raw):
+        if not isinstance(obj, dict):
+            continue
+        if "innings" in obj and isinstance(obj["innings"], list):
+            linescore_obj = obj
+        elif "team" in obj and isinstance(obj["team"], dict):
+            teams_parsed.append(obj["team"])
+        elif "teams" in obj and isinstance(obj["teams"], list):
+            for t in obj["teams"]:
+                if isinstance(t, dict):
+                    teams_parsed.append(t.get("team", t) if isinstance(t.get("team"), dict) else t)
+        elif "batting_stats" in obj or "pitching_stats" in obj:
+            teams_parsed.append(obj)
+
+    if len(teams_parsed) >= 1:
+        away_dict = teams_parsed[0]
+    if len(teams_parsed) >= 2:
+        home_dict = teams_parsed[1]
+        t0_id = bounded_int(teams_parsed[0].get("team_id", -1), -1)
+        t1_id = bounded_int(teams_parsed[1].get("team_id", -1), -1)
+        if t0_id == home_id and t1_id != home_id:
+            away_dict, home_dict = teams_parsed[1], teams_parsed[0]
+
+    if linescore_obj and isinstance(linescore_obj.get("innings"), list):
+        inns = [x for x in linescore_obj["innings"] if isinstance(x, dict)]
+        if inns:
+            away_r = [bounded_int(x.get("away", 0), 0, minimum=0) for x in inns]
+            home_r = [bounded_int(x.get("home", 0), 0, minimum=0) for x in inns]
+
+    if not away_r:
+        br = away_dict.get("box_r")
+        if isinstance(br, list):
+            away_r = [bounded_int(x, 0, minimum=0) for x in br]
+        elif isinstance(br, str) and br.strip():
+            away_r = [bounded_int(x, 0, minimum=0) for x in br.split(",") if x.strip() != ""]
+    if not home_r:
+        br = home_dict.get("box_r")
+        if isinstance(br, list):
+            home_r = [bounded_int(x, 0, minimum=0) for x in br]
+        elif isinstance(br, str) and br.strip():
+            home_r = [bounded_int(x, 0, minimum=0) for x in br.split(",") if x.strip() != ""]
+
+    return {
+        "away_dict": away_dict,
+        "home_dict": home_dict,
+        "away_r": away_r,
+        "home_r": home_r,
+        "linescore_obj": linescore_obj,
+    }
+
+
+def _apply_boxscore_player_stats(profile, game_entry, parsed_box):
+    if not game_entry or game_entry.get("player_stats_applied") or not parsed_box:
+        return False
+    away_dict = parsed_box.get("away_dict") or {}
+    home_dict = parsed_box.get("home_dict") or {}
+    home_id, away_id = _resolve_summary_team_ids(profile, game_entry)
+    player_is_home = (home_id == profile.player_id) or (away_id != profile.player_id)
+
+    user_team = home_dict if player_is_home else away_dict
+    for cand in (home_dict, away_dict):
+        if not isinstance(cand, dict):
+            continue
+        if bounded_int(cand.get("team_id", -1), -1) == profile.player_id or bounded_int(cand.get("player_id", -1), -1) == profile.player_id:
+            user_team = cand
+            break
+
+    bat_list = user_team.get("batting_stats") if isinstance(user_team.get("batting_stats"), list) else []
+    pit_list = user_team.get("pitching_stats") if isinstance(user_team.get("pitching_stats"), list) else []
+    if not bat_list and not pit_list:
+        return False
+
+    hl_counts = _parse_highlight_counts(user_team.get("highlights") or [], ("HR", "SB"))
+    hr_map = hl_counts.get("HR", {})
+    sb_map = hl_counts.get("SB", {})
+
+    def _lookup_hl(hmap, pname):
+        total = 0
+        for hname, cnt in hmap.items():
+            if _names_match(hname, pname):
+                total += cnt
+        return total
+
+    updated_any = False
+    for b in bat_list:
+        if not isinstance(b, dict):
+            continue
+        pname = str(b.get("player_name") or "").strip()
+        card = _match_owned_card_by_name(profile, pname, prefer_pitcher=False)
+        if card is None or _is_pitcher_card(card):
+            continue
+        s = card.setdefault("season_2015", {})
+        s["ab"] = int(s.get("ab", 0)) + bounded_int(b.get("ab", 0), 0, minimum=0)
+        s["h"] = int(s.get("h", 0)) + bounded_int(b.get("h", 0), 0, minimum=0)
+        s["r"] = int(s.get("r", 0)) + bounded_int(b.get("r", 0), 0, minimum=0)
+        s["rbi"] = int(s.get("rbi", 0)) + bounded_int(b.get("rbi", 0), 0, minimum=0)
+        s["bb"] = int(s.get("bb", 0)) + bounded_int(b.get("bb", 0), 0, minimum=0)
+        s["so"] = int(s.get("so", 0)) + bounded_int(b.get("so", 0), 0, minimum=0)
+        s["hr"] = int(s.get("hr", 0)) + max(
+            bounded_int(b.get("hr", 0), 0, minimum=0),
+            _lookup_hl(hr_map, pname),
+        )
+        s["sb"] = int(s.get("sb", 0)) + max(
+            bounded_int(b.get("sb", 0), 0, minimum=0),
+            _lookup_hl(sb_map, pname),
+        )
+        s["avg"] = _format_avg(s["h"], s["ab"])
+        updated_any = True
+
+    win_p_name = str(game_entry.get("win_p_name") or "").strip()
+    lose_p_name = str(game_entry.get("lose_p_name") or "").strip()
+    save_p_name = str(game_entry.get("save_p_name") or "").strip()
+
+    for p in pit_list:
+        if not isinstance(p, dict):
+            continue
+        pname = str(p.get("player_name") or "").strip()
+        card = _match_owned_card_by_name(profile, pname, prefer_pitcher=True)
+        if card is None:
+            continue
+        s = card.setdefault("season_2015", {})
+        s["er"] = int(s.get("er", 0)) + bounded_int(p.get("er", 0), 0, minimum=0)
+        add_outs = _parse_ip_thirds(p.get("ip_thirds") if p.get("ip_thirds") not in (None, "") else p.get("ip", "0.0"))
+        s["ip_thirds"] = int(s.get("ip_thirds", _parse_ip_thirds(s.get("ip", "0.0")))) + add_outs
+        s["so"] = int(s.get("so", 0)) + bounded_int(p.get("so", 0), 0, minimum=0)
+        s["bb"] = int(s.get("bb", 0)) + bounded_int(p.get("bb", 0), 0, minimum=0)
+        s["h"] = int(s.get("h", 0)) + bounded_int(p.get("h", 0), 0, minimum=0)
+        s["r"] = int(s.get("r", 0)) + bounded_int(p.get("r", 0), 0, minimum=0)
+        w_add = bounded_int(p.get("w", p.get("win", 0)), 0, minimum=0)
+        l_add = bounded_int(p.get("l", p.get("loss", 0)), 0, minimum=0)
+        sv_add = bounded_int(p.get("sv", p.get("save", 0)), 0, minimum=0)
+        if not w_add and win_p_name and _names_match(pname, win_p_name):
+            w_add = 1
+        if not l_add and lose_p_name and _names_match(pname, lose_p_name):
+            l_add = 1
+        if not sv_add and save_p_name and _names_match(pname, save_p_name):
+            sv_add = 1
+        s["w"] = int(s.get("w", 0)) + w_add
+        s["l"] = int(s.get("l", 0)) + l_add
+        s["sv"] = int(s.get("sv", 0)) + sv_add
+        outs = int(s["ip_thirds"])
+        s["ip"] = f"{outs // 3}.{outs % 3}"
+        s["era"] = f"{(int(s['er']) * 27.0 / outs):.2f}" if outs > 0 else "0.00"
+        updated_any = True
+
+    if updated_any:
+        game_entry["player_stats_applied"] = True
+    return updated_any
+
+
+def _apply_direct_player_stats(profile, game_entry, raw_stats):
+    """Apply optional JSON players/player_stats payload from arena_player.update_stats."""
+    if not game_entry or game_entry.get("player_stats_applied") or not raw_stats:
+        return False
+    objs = _parse_lenient_json_objects(raw_stats) if isinstance(raw_stats, str) else (raw_stats if isinstance(raw_stats, list) else [raw_stats])
+    if not objs:
+        return False
+    inv = profile.data.get("inventory", {})
+    by_rid = {}
+    for card in inv.values():
+        if isinstance(card, dict):
+            rid = int(card.get("roster_player_id", card.get("id", -1)) or -1)
+            if rid > 0:
+                by_rid[rid] = card
+
+    applied = False
+    for row in objs:
+        if not isinstance(row, dict):
+            continue
+        card = None
+        for key in ("roster_player_id", "id", "player_id"):
+            raw_id = row.get(key)
+            if raw_id not in (None, ""):
+                s_id = str(raw_id).strip()
+                if s_id in inv:
+                    card = inv[s_id]
+                    break
+                if s_id.isdigit() and int(s_id) in by_rid:
+                    card = by_rid[int(s_id)]
+                    break
+        if card is None and row.get("player_name"):
+            card = _match_owned_card_by_name(profile, row.get("player_name"))
+        if card is None:
+            continue
+        s = card.setdefault("season_2015", {})
+        if _is_pitcher_card(card) or any(k in row for k in ("ip", "ip_thirds", "er", "w", "l", "sv")):
+            s["er"] = int(s.get("er", 0)) + bounded_int(row.get("er", 0), 0, minimum=0)
+            add_outs = _parse_ip_thirds(row.get("ip_thirds") if row.get("ip_thirds") not in (None, "") else row.get("ip", "0.0"))
+            s["ip_thirds"] = int(s.get("ip_thirds", _parse_ip_thirds(s.get("ip", "0.0")))) + add_outs
+            s["so"] = int(s.get("so", 0)) + bounded_int(row.get("so", 0), 0, minimum=0)
+            s["w"] = int(s.get("w", 0)) + bounded_int(row.get("w", 0), 0, minimum=0)
+            s["l"] = int(s.get("l", 0)) + bounded_int(row.get("l", 0), 0, minimum=0)
+            s["sv"] = int(s.get("sv", 0)) + bounded_int(row.get("sv", 0), 0, minimum=0)
+            outs = int(s["ip_thirds"])
+            s["ip"] = f"{outs // 3}.{outs % 3}"
+            s["era"] = f"{(int(s['er']) * 27.0 / outs):.2f}" if outs > 0 else "0.00"
+        else:
+            for k in ("ab", "h", "hr", "rbi", "sb", "so"):
+                s[k] = int(s.get(k, 0)) + bounded_int(row.get(k, 0), 0, minimum=0)
+            s["avg"] = _format_avg(s["h"], s["ab"])
+        applied = True
+
+    if applied:
+        game_entry["player_stats_applied"] = True
+    return applied
+
+
+def _find_pitcher_box_line(pitching_stats, pitcher_name):
+    if not pitcher_name or not isinstance(pitching_stats, list):
+        return None
+    for p in pitching_stats:
+        if isinstance(p, dict) and _names_match(p.get("player_name", ""), pitcher_name):
+            return p
+    return None
+
+
+def _select_potg(team_dict, highlights=None):
+    if not isinstance(team_dict, dict):
+        return "", None
+    hl_map = _parse_highlight_counts(highlights if highlights is not None else (team_dict.get("highlights") or []), ("HR",))
+    hr_map = hl_map.get("HR", {})
+
+    def _lookup_hr(pname):
+        total = 0
+        for hname, cnt in hr_map.items():
+            if _names_match(hname, pname):
+                total += cnt
+        return total
+
+    best_score = -1e9
+    best_name = ""
+    best_stats = None
+
+    for b in (team_dict.get("batting_stats") or []):
+        if not isinstance(b, dict):
+            continue
+        pname = str(b.get("player_name") or "").strip()
+        if not pname:
+            continue
+        ab = bounded_int(b.get("ab", 0), 0, minimum=0)
+        h = bounded_int(b.get("h", 0), 0, minimum=0)
+        hr = bounded_int(b.get("hr", _lookup_hr(pname)), 0, minimum=0)
+        rbi = bounded_int(b.get("rbi", 0), 0, minimum=0)
+        r = bounded_int(b.get("r", 0), 0, minimum=0)
+        bb = bounded_int(b.get("bb", 0), 0, minimum=0)
+        score = h * 2.0 + hr * 4.0 + rbi * 2.0 + r * 1.0 + bb * 0.5
+        if score > best_score:
+            best_score = score
+            best_name = pname
+            best_stats = {
+                "stat1_name": "AB", "stat1_val": str(ab),
+                "stat2_name": "H", "stat2_val": str(h),
+                "stat3_name": "HR", "stat3_val": str(hr),
+                "stat4_name": "RBI", "stat4_val": str(rbi),
+            }
+
+    for p in (team_dict.get("pitching_stats") or []):
+        if not isinstance(p, dict):
+            continue
+        pname = str(p.get("player_name") or "").strip()
+        if not pname:
+            continue
+        ip_thirds = _parse_ip_thirds(p.get("ip_thirds") if p.get("ip_thirds") not in (None, "") else p.get("ip", "0.0"))
+        er = bounded_int(p.get("er", 0), 0, minimum=0)
+        h = bounded_int(p.get("h", 0), 0, minimum=0)
+        so = bounded_int(p.get("so", 0), 0, minimum=0)
+        score = (ip_thirds / 3.0) * 1.5 + so * 0.75 - er * 2.0 - h * 0.25
+        if score > best_score:
+            best_score = score
+            best_name = pname
+            best_stats = {
+                "stat1_name": "IP", "stat1_val": f"{ip_thirds // 3}.{ip_thirds % 3}",
+                "stat2_name": "H", "stat2_val": str(h),
+                "stat3_name": "ER", "stat3_val": str(er),
+                "stat4_name": "SO", "stat4_val": str(so),
+            }
+
+    return best_name, best_stats
+
+
+def _game_summary_xml(profile, game_entry=None, roster_players=None):
     g = game_entry or {}
     my_runs = int(g.get("my_runs", 0))
     opp_runs = int(g.get("opp_runs", 0))
@@ -3573,15 +4276,23 @@ def _game_summary_xml(profile, game_entry=None):
     win_h, win_s, win_b = (home_h, home_s, home_b) if home_won else (away_h, away_s, away_b)
     lose_h, lose_s, lose_b = (away_h, away_s, away_b) if home_won else (home_h, home_s, home_b)
 
-    num_innings = max(9, innings)
-    raw_away_inn = [0] * num_innings
-    raw_home_inn = [0] * num_innings
-    if away_runs > 0:
-        for r_idx in range(away_runs):
-            raw_away_inn[r_idx % max(1, min(innings, num_innings))] += 1
-    if home_runs > 0:
-        for r_idx in range(home_runs):
-            raw_home_inn[r_idx % max(1, min(innings, num_innings))] += 1
+    parsed_box = _parse_saved_boxscore(profile, g)
+    box_away_r = (parsed_box or {}).get("away_r") or []
+    box_home_r = (parsed_box or {}).get("home_r") or []
+    if box_away_r and box_home_r:
+        num_innings = max(9, innings, len(box_away_r), len(box_home_r))
+        raw_away_inn = list(box_away_r) + [0] * (num_innings - len(box_away_r))
+        raw_home_inn = list(box_home_r) + [0] * (num_innings - len(box_home_r))
+    else:
+        num_innings = max(9, innings)
+        raw_away_inn = [0] * num_innings
+        raw_home_inn = [0] * num_innings
+        if away_runs > 0:
+            for r_idx in range(away_runs):
+                raw_away_inn[r_idx % max(1, min(innings, num_innings))] += 1
+        if home_runs > 0:
+            for r_idx in range(home_runs):
+                raw_home_inn[r_idx % max(1, min(innings, num_innings))] += 1
     inning_nodes = "".join(
         elem("inning", {"inning": i + 1, "away": raw_away_inn[i], "home": raw_home_inn[i]})
         for i in range(num_innings)
@@ -3601,6 +4312,61 @@ def _game_summary_xml(profile, game_entry=None):
         "stat3_name": "", "stat3_val": "",
         "stat4_name": "", "stat4_val": "",
     }
+    away_dict = (parsed_box or {}).get("away_dict") or {}
+    home_dict = (parsed_box or {}).get("home_dict") or {}
+    all_pitchers = list(away_dict.get("pitching_stats") or []) + list(home_dict.get("pitching_stats") or [])
+
+    def _resolve_person(raw_name, fallback_team_id, prefer_pitcher=None):
+        first_n, last_n = _split_display_name(raw_name)
+        card = _match_owned_card_by_name(profile, raw_name, prefer_pitcher=prefer_pitcher) if raw_name else None
+        if card is not None:
+            cf = str(card.get("first_name") or first_n)
+            cl = str(card.get("last_name") or last_n)
+            cid = int(card.get("roster_player_id", card.get("id", 0)))
+            tid = int(card.get("mlb_team_id", card.get("team_id", fallback_team_id)))
+            return cid, cf, cl, tid
+        rp = _match_roster_player_by_name(roster_players, raw_name, team_id=fallback_team_id, prefer_pitcher=prefer_pitcher) if raw_name else None
+        if rp is not None:
+            rf = str(rp.get("first_name") or first_n)
+            rl = str(rp.get("last_name") or last_n)
+            rid = int(rp.get("roster_player_id", rp.get("id", 0)))
+            rtid = int(rp.get("mlb_team_id", rp.get("team_id", fallback_team_id)))
+            return rid, rf, rl, rtid
+        return 0, first_n, last_n, fallback_team_id
+
+    def _pitcher_node(tag_name, raw_name, fallback_team_id):
+        stats_attrs = dict(empty_stats)
+        line = _find_pitcher_box_line(all_pitchers, raw_name)
+        if line is not None:
+            outs = _parse_ip_thirds(line.get("ip_thirds") if line.get("ip_thirds") not in (None, "") else line.get("ip", "0.0"))
+            stats_attrs = {
+                "stat1_name": "IP", "stat1_val": f"{outs // 3}.{outs % 3}",
+                "stat2_name": "H", "stat2_val": str(bounded_int(line.get("h", 0), 0, minimum=0)),
+                "stat3_name": "ER", "stat3_val": str(bounded_int(line.get("er", 0), 0, minimum=0)),
+                "stat4_name": "SO", "stat4_val": str(bounded_int(line.get("so", 0), 0, minimum=0)),
+            }
+        cid, first_n, last_n, tid = _resolve_person(raw_name, fallback_team_id, prefer_pitcher=True)
+        return elem(tag_name, {"id": cid, "first_name": first_n, "last_name": last_n, "team_id": tid, **stats_attrs})
+
+    win_team_dict = home_dict if home_won else away_dict
+    lose_team_dict = away_dict if home_won else home_dict
+    win_tid = home_id if home_won else away_id
+    lose_tid = away_id if home_won else home_id
+
+    potg_name, potg_stats = _select_potg(win_team_dict)
+    potg_tid = win_tid
+    if not potg_name:
+        potg_name, potg_stats = _select_potg(lose_team_dict)
+        potg_tid = lose_tid
+    potg_cid, potg_first, potg_last, potg_tid = _resolve_person(potg_name, potg_tid, prefer_pitcher=None)
+    potg_node = elem("potg", {
+        "id": potg_cid,
+        "first_name": potg_first,
+        "last_name": potg_last,
+        "team_id": potg_tid if potg_name else 0,
+        **(potg_stats or empty_stats),
+    })
+
     my_rating_init = int(g.get("rating_init", home_rating if player_is_home else away_rating))
     my_rating_change = int(g.get("rating_change", 0))
     my_rating_end = int(g.get("rating_end", my_rating_init + my_rating_change))
@@ -3642,9 +4408,9 @@ def _game_summary_xml(profile, game_entry=None):
             "rating_end": away_rating_end,
         })
         + linescore
-        + elem("winning_pitcher", {"id": 0, "first_name": g.get("win_p_name", ""), "last_name": "", "team_id": 0, **empty_stats})
-        + elem("losing_pitcher", {"id": 0, "first_name": g.get("lose_p_name", ""), "last_name": "", "team_id": 0, **empty_stats})
-        + elem("potg", {"id": 0, "first_name": "", "last_name": "", "team_id": 0, **empty_stats})
+        + _pitcher_node("winning_pitcher", g.get("win_p_name", ""), win_tid)
+        + _pitcher_node("losing_pitcher", g.get("lose_p_name", ""), lose_tid)
+        + potg_node
     )
 
     winning_team_name = "" if g.get("friendly_quit") else (home_name if home_won else away_name)
@@ -3867,6 +4633,7 @@ def _player_card_xml(card, tag="player"):
     # Sibling <statbars><statpage><column header="..."><stat name="..." value="..."/>
     # Plus <statgrid><statcol header="..."><stat name="..." value="..."/></statcol> x 7 columns
     # matching dd_PlayerCard: online[arenapc][statgrid][statcol][0..6][stat][0..2][name|value].
+    s2015 = card.get("season_2015") or {}
     s2014 = card.get("season_2014") or {}
     car = card.get("career_stats") or {}
     if is_pit:
@@ -3882,14 +4649,34 @@ def _player_card_xml(card, tag="player"):
             ("VELOCITY", int(card.get("velocity", 70))),
             ("BREAK", int(card.get("movement", 70))),
         )
+        w15 = int(s2015.get("w", 0))
+        l15 = int(s2015.get("l", 0))
+        er15 = int(s2015.get("er", 0))
+        so15 = int(s2015.get("so", 0))
+        sv15 = int(s2015.get("sv", 0))
+        ip15_thirds = _parse_ip_thirds(s2015.get("ip_thirds") if s2015.get("ip_thirds") not in (None, "") else s2015.get("ip", "0.0"))
+        ip15 = f"{ip15_thirds // 3}.{ip15_thirds % 3}"
+        era15 = f"{(er15 * 27.0 / ip15_thirds):.2f}" if ip15_thirds > 0 else "0.00"
+        has_s15 = any((w15, l15, er15, so15, sv15, ip15_thirds))
+
+        base_car = car if any((int(car.get("w", 0)), int(car.get("l", 0)), int(car.get("er", 0)), int(car.get("so", 0)), int(car.get("sv", 0)), _parse_ip_thirds(car.get("ip_thirds") if car.get("ip_thirds") not in (None, "") else car.get("ip", "0.0")))) else (s2014 if has_s15 else car)
+        car_w = int(base_car.get("w", 0)) + w15
+        car_l = int(base_car.get("l", 0)) + l15
+        car_er = int(base_car.get("er", 0)) + er15
+        car_so = int(base_car.get("so", 0)) + so15
+        car_sv = int(base_car.get("sv", 0)) + sv15
+        car_outs = _parse_ip_thirds(base_car.get("ip_thirds") if base_car.get("ip_thirds") not in (None, "") else base_car.get("ip", "0.0")) + ip15_thirds
+        car_ip = f"{car_outs // 3}.{car_outs % 3}" if has_s15 else base_car.get("ip", "0.0")
+        car_era = (f"{(car_er * 27.0 / car_outs):.2f}" if car_outs > 0 else "0.00") if has_s15 else base_car.get("era", "0.00")
+
         grid_cols = (
-            ("W",    (0,      int(s2014.get("w", 0)),         int(car.get("w", 0)))),
-            ("L",    (0,      int(s2014.get("l", 0)),         int(car.get("l", 0)))),
-            ("ERA",  ("0.00", s2014.get("era", "0.00"),       car.get("era", "0.00"))),
-            ("IP",   ("0.0",  s2014.get("ip", "0.0"),         car.get("ip", "0.0"))),
-            ("SO",   (0,      int(s2014.get("so", 0)),        int(car.get("so", 0)))),
-            ("SV",   (0,      int(s2014.get("sv", 0)),        int(car.get("sv", 0)))),
-            ("ER",   (0,      int(s2014.get("er", 0)),        int(car.get("er", 0)))),
+            ("W",    (w15,   int(s2014.get("w", 0)),   car_w)),
+            ("L",    (l15,   int(s2014.get("l", 0)),   car_l)),
+            ("ERA",  (era15, s2014.get("era", "0.00"), car_era)),
+            ("IP",   (ip15,  s2014.get("ip", "0.0"),   car_ip)),
+            ("SO",   (so15,  int(s2014.get("so", 0)),  car_so)),
+            ("SV",   (sv15,  int(s2014.get("sv", 0)),  car_sv)),
+            ("ER",   (er15,  int(s2014.get("er", 0)),  car_er)),
         )
     else:
         col1_hdr = "HITTING"
@@ -3904,14 +4691,32 @@ def _player_card_xml(card, tag="player"):
             ("SPEED", int(card.get("speed", 65))),
             ("STEAL", int(card.get("baserunning_ability", 55))),
         )
+        ab15 = int(s2015.get("ab", 0))
+        h15 = int(s2015.get("h", 0))
+        hr15 = int(s2015.get("hr", 0))
+        rbi15 = int(s2015.get("rbi", 0))
+        sb15 = int(s2015.get("sb", 0))
+        so15 = int(s2015.get("so", 0))
+        avg15 = _format_avg(h15, ab15)
+        has_s15 = any((ab15, h15, hr15, rbi15, sb15, so15))
+
+        base_car = car if any((int(car.get("ab", 0)), int(car.get("h", 0)), int(car.get("hr", 0)), int(car.get("rbi", 0)), int(car.get("sb", 0)), int(car.get("so", 0)))) else (s2014 if has_s15 else car)
+        car_ab = int(base_car.get("ab", 0)) + ab15
+        car_h = int(base_car.get("h", 0)) + h15
+        car_hr = int(base_car.get("hr", 0)) + hr15
+        car_rbi = int(base_car.get("rbi", 0)) + rbi15
+        car_sb = int(base_car.get("sb", 0)) + sb15
+        car_so = int(base_car.get("so", 0)) + so15
+        car_avg = _format_avg(car_h, car_ab) if has_s15 else base_car.get("avg", ".000")
+
         grid_cols = (
-            ("AVG", (".000", s2014.get("avg", ".000"), car.get("avg", ".000"))),
-            ("HR",  (0,      int(s2014.get("hr", 0)),  int(car.get("hr", 0)))),
-            ("RBI", (0,      int(s2014.get("rbi", 0)), int(car.get("rbi", 0)))),
-            ("SB",  (0,      int(s2014.get("sb", 0)),  int(car.get("sb", 0)))),
-            ("H",   (0,      int(s2014.get("h", 0)),   int(car.get("h", 0)))),
-            ("AB",  (0,      int(s2014.get("ab", 0)),  int(car.get("ab", 0)))),
-            ("SO",  (0,      int(s2014.get("so", 0)),  int(car.get("so", 0)))),
+            ("AVG", (avg15, s2014.get("avg", ".000"), car_avg)),
+            ("HR",  (hr15,  int(s2014.get("hr", 0)),  car_hr)),
+            ("RBI", (rbi15, int(s2014.get("rbi", 0)), car_rbi)),
+            ("SB",  (sb15,  int(s2014.get("sb", 0)),  car_sb)),
+            ("H",   (h15,   int(s2014.get("h", 0)),   car_h)),
+            ("AB",  (ab15,  int(s2014.get("ab", 0)),  car_ab)),
+            ("SO",  (so15,  int(s2014.get("so", 0)),  car_so)),
         )
     col2_stats = (
         ("FIELDING", int(card.get("fielding_ability", 65))),
@@ -4820,12 +5625,17 @@ def _save_game_log(profile, params, files=None):
         entry["stadium_id"] = bounded_int(stadium_id, 0)
 
     logs = profile.data.setdefault("game_logs", {})
+    existing_gl = logs.get(str(gid))
+    if isinstance(existing_gl, dict) and existing_gl.get("arena_player_stats") and not entry.get("arena_player_stats"):
+        entry["arena_player_stats"] = existing_gl["arena_player_stats"]
     logs[str(gid)] = entry
     if match is not None:
         if log_data:
             match["has_game_log"] = True
         if boxscore_raw:
             match["has_boxscore"] = True
+            parsed_box = _parse_saved_boxscore(profile, match)
+            _apply_boxscore_player_stats(profile, match, parsed_box)
     profile.save()
     return gid
 
@@ -5216,12 +6026,19 @@ def game_history_xml(profile, params=None):
             home_won = str(g["home_won"]).strip().lower() in ("true", "1")
         else:
             home_won = bool(g.get("won", True)) == player_is_home
-        inn_away = [0] * 9
-        inn_home = [0] * 9
-        for r_idx in range(away_runs):
-            inn_away[r_idx % max(1, min(innings, 9))] += 1
-        for r_idx in range(home_runs):
-            inn_home[r_idx % max(1, min(innings, 9))] += 1
+        parsed_box = _parse_saved_boxscore(profile, g)
+        box_away_r = (parsed_box or {}).get("away_r") or []
+        box_home_r = (parsed_box or {}).get("home_r") or []
+        if box_away_r and box_home_r:
+            inn_away = list(box_away_r[:9]) + [0] * max(0, 9 - len(box_away_r))
+            inn_home = list(box_home_r[:9]) + [0] * max(0, 9 - len(box_home_r))
+        else:
+            inn_away = [0] * 9
+            inn_home = [0] * 9
+            for r_idx in range(away_runs):
+                inn_away[r_idx % max(1, min(innings, 9))] += 1
+            for r_idx in range(home_runs):
+                inn_home[r_idx % max(1, min(innings, 9))] += 1
         inn_attrs = {}
         for i in range(9):
             inn_attrs[f"inning_{i + 1}"] = i + 1
@@ -5512,7 +6329,14 @@ def handle_dd_route(route, profile, params, files, catalog_items=None, roster_pl
         return _player_card_xml(card, "player")
 
     if route == "arena_player.create_picks":
-        candidates, winner_idx, last_idx = profile.create_postgame_picks(roster_players=roster_players)
+        gid = bounded_int(params.get("game_id", 0), 0)
+        games = profile.data.get("games", [])
+        match = next((g for g in games if g.get("id") == gid), None) if gid else (games[-1] if games else None)
+        skill_level = params.get("skill_level") or (match.get("skill_level") if match else None)
+        won = bool(match.get("won", True)) if match else True
+        candidates, winner_idx, last_idx = profile.create_postgame_picks(
+            roster_players=roster_players, skill_level=skill_level, won=won
+        )
         cards_xml = "".join(
             _player_xml(c, "arena_card", {
                 "in_squad": 0,
@@ -5534,11 +6358,21 @@ def handle_dd_route(route, profile, params, files, catalog_items=None, roster_pl
         if match is None and games:
             match = games[-1]
         if match is not None:
-            for field in ("home_team", "away_team", "cpu_team", "skill_level", "home_won", "inning"):
+            for field in ("home_team", "away_team", "cpu_team", "skill_level", "home_won", "inning", "complete"):
                 if field in params:
                     match[field] = xml_text(params.get(field, ""), 64)
+            for field in ("arena_line_score", "pog"):
+                if field in params:
+                    match[field] = xml_text(params.get(field, ""), 4096)
             if "inning" in params:
                 match["innings"] = max(1, bounded_int(params.get("inning"), match.get("innings", 1), minimum=1))
+            if "arena_player_stats" in params and params.get("arena_player_stats"):
+                logs = profile.data.setdefault("game_logs", {})
+                gl_entry = logs.setdefault(str(match.get("id", gid)), {"game_id": int(match.get("id", gid)), "timestamp": _now_iso()})
+                gl_entry["arena_player_stats"] = xml_text(params.get("arena_player_stats"), 65536)
+            raw_pstats = params.get("players") or params.get("player_stats")
+            if raw_pstats:
+                _apply_direct_player_stats(profile, match, raw_pstats)
             profile.save()
         return roster_xml(profile)
 
@@ -5732,7 +6566,7 @@ def handle_dd_route(route, profile, params, files, catalog_items=None, roster_pl
         gid = bounded_int(params.get("id", params.get("game_id", 0)), 0)
         games = profile.data.get("games", [])
         match = next((g for g in games if g.get("id") == gid), None) if gid else (games[-1] if games else None)
-        return _game_summary_xml(profile, match)
+        return _game_summary_xml(profile, match, roster_players=roster_players)
 
     if route == "arena_game.details":
         gid = bounded_int(params.get("id", params.get("game_id", 0)), 0)

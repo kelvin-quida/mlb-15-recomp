@@ -30,7 +30,7 @@ DEFAULT_PROFILES_DIR = ROOT / "profiles"
 DEFAULT_CONTENT_DIR = ROOT / "content"
 _LOGO_PATH_RE = re.compile(r"^(?:/arena_teams_data/(\d+))?/logo(\d+)\.bin$")
 _TEAM_XML_PATH_RE = re.compile(r"^/arena_teams_data/(\d+)/team\.xml$")
-_PLAYER_XML_PATH_RE = re.compile(r"^/arena_teams_data/(\d+)/player\.xml$")
+_PLAYER_XML_PATH_RE = re.compile(r"^(?:/arena_teams_data/(\d+))?/player\.xml$")
 
 
 class ServerState:
@@ -167,10 +167,10 @@ def make_handler(state):
                 self._send_bytes(200, "application/xml;charset=utf-8", xml_body, extra_headers=extra)
                 return
 
-            # Static/cached DD player.xml (/arena_teams_data/<team_id>/player.xml, client buffer is 0x2000B)
+            # Static/cached DD player.xml (/arena_teams_data/<team_id>/player.xml or bare /player.xml, client buffer is 0x2000B)
             player_xml_match = _PLAYER_XML_PATH_RE.match(clean_path)
             if player_xml_match:
-                team_id = int(player_xml_match.group(1))
+                team_id = int(player_xml_match.group(1)) if player_xml_match.group(1) is not None else state.profile.player_id
                 with state.lock:
                     state.request_count += 1
                     xml_body = envelope(elem("arena_players", {"total": 0}))
