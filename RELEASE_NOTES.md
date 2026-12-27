@@ -1,3 +1,25 @@
+# MLB 15 Recomp 0.9.2
+
+## RecompLauncher integration: Online / Diamond Dynasty enabled automatically
+
+Launching MLB 15 through RecompLauncher now starts with local Online / **Diamond Dynasty** enabled by default (`--online`). `MLB15Recomp.exe` automatically starts the local loopback server using the bundled embeddable Python 3.13 runtime (extracting disc assets on first launch if needed), stores Diamond Dynasty profiles inside RecompLauncher's persistent data directory (`{data}/server/profiles`, now included in RecompLauncher saves/backups), and shuts the server down automatically when the game exits. If an external server is already running (for example via `MLB15Launcher.exe` or `Play_MLB15_Online.bat`), it is reused seamlessly.
+
+## Updated Native Edge Geometry option (`GPU + AVX2`, `CPU Only`, or `Off`)
+
+Updated the advanced **Native Edge Geometry** setting in `recomplauncher.json` to reflect the current Direct3D 12 GPU compute + AVX2 CPU architecture. Players can now choose between **GPU + AVX2 (Default)**, **CPU Only (AVX2)** (`--edge-hle=cpu`, disabling only `D3D12_GPU_EDGE`), or **Off (SPU VM)** (`--edge-hle=off`) for troubleshooting.
+
+## Direct launch with no console window
+
+`MLB15Recomp.exe` now links against the Windows GUI subsystem (`/SUBSYSTEM:WINDOWS`), eliminating the background terminal window when launching directly or via RecompLauncher while preserving `stdout`/`stderr` log redirection. Also fixed a harmless socket reset message in `server.log` during watchdog registration.
+
+## Windows download
+
+Download **MLB15Recomp-0.9.2-win64.zip** from the release assets. It includes `MLB15Recomp.exe`, `MLB15Launcher.exe`, the local Diamond Dynasty server with bundled Python 3.13 runtime, the end-user `README.md`, `bat\` scripts, and `recomplauncher.json`.
+
+Runtime: `ps3recomp @ 3b03fa0`.
+
+---
+
 # MLB 15 Recomp 0.9.1
 
 ## Much smoother first-time launch & faster Diamond Dynasty menus (up to 92% less shader stutter)

@@ -1649,3 +1649,430 @@ extern "C" void mlb15_online_post_arena_player(unsigned int player_ea, unsigned 
         }
     }
 }
+
+#ifdef _WIN32
+namespace {
+
+HANDLE g_owned_server_proc = nullptr;
+std::once_flag g_server_atexit_once;
+
+bool win_file_exists(const std::wstring& p) {
+    DWORD a = GetFileAttributesW(p.c_str());
+    return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+bool win_dir_exists(const std::wstring& p) {
+    DWORD a = GetFileAttributesW(p.c_str());
+    return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+std::wstring win_join(const std::wstring& a, const std::wstring& b) {
+    if (a.empty()) return b;
+    wchar_t c = a.back();
+    return (c == L'\\' || c == L'/') ? a + b : a + L"\\" + b;
+}
+
+std::wstring win_dir_of(const std::wstring& p) {
+    size_t i = p.find_last_of(L"\\/");
+    return (i == std::wstring::npos) ? L"" : p.substr(0, i);
+}
+
+std::wstring win_absolute(const std::wstring& p) {
+    wchar_t buf[MAX_PATH * 4];
+    DWORD n = GetFullPathNameW(p.c_str(), static_cast<DWORD>(sizeof(buf) / sizeof(buf[0])), buf, nullptr);
+    return (n > 0 && n < sizeof(buf) / sizeof(buf[0])) ? std::wstring(buf) : p;
+}
+
+void win_ensure_dir_recursive(const std::wstring& dir) {
+    if (dir.empty()) return;
+    std::wstring tmp = dir;
+    size_t start = 0;
+    if (tmp.size() >= 2 && tmp[1] == L':') start = 2;
+    while (start < tmp.size() && (tmp[start] == L'\\' || tmp[start] == L'/')) ++start;
+    for (size_t i = start; i < tmp.size(); ++i) {
+        if (tmp[i] == L'\\' || tmp[i] == L'/') {
+            wchar_t saved = tmp[i];
+            tmp[i] = L'\0';
+            CreateDirectoryW(tmp.c_str(), nullptr);
+            tmp[i] = saved;
+        }
+    }
+    CreateDirectoryW(tmp.c_str(), nullptr);
+}
+
+std::wstring ansi_to_wide(const char* s) {
+    if (!s || !*s) return {};
+    int n = MultiByteToWideChar(CP_ACP, 0, s, -1, nullptr, 0);
+    if (n <= 1) return {};
+    std::wstring w(static_cast<size_t>(n - 1), L'\0');
+    MultiByteToWideChar(CP_ACP, 0, s, -1, &w[0], n);
+    return w;
+}
+
+std::string wide_to_utf8(const std::wstring& w) {
+    if (w.empty()) return {};
+    int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
+    if (n <= 0) return {};
+    std::string s(static_cast<size_t>(n), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), &s[0], n, nullptr, nullptr);
+    return s;
+}
+
+bool is_local_server_listening(u16 port) {
+    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == INVALID_SOCKET) return false;
+    u_long nonblock = 1;
+    ioctlsocket(s, FIONBIO, &nonblock);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    int r = connect(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+    bool ok = false;
+    if (r == 0) {
+        ok = true;
+    } else if (WSAGetLastError() == WSAEWOULDBLOCK) {
+        fd_set wfds;
+        FD_ZERO(&wfds);
+        FD_SET(s, &wfds);
+        timeval tv{0, 150000};
+        if (select(0, nullptr, &wfds, nullptr, &tv) > 0) {
+            int err = 0;
+            int len = sizeof(err);
+            if (getsockopt(s, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&err), &len) == 0 && err == 0)
+                ok = true;
+        }
+    }
+    closesocket(s);
+    return ok;
+}
+
+void notify_server_watch_pid(u16 port, DWORD pid) {
+    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == INVALID_SOCKET) return;
+    DWORD timeout_ms = 500;
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout_ms), sizeof(timeout_ms));
+    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&timeout_ms), sizeof(timeout_ms));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (connect(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0) {
+        std::string req = "GET /_watch_pid?pid=" + std::to_string(pid) +
+                          " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+        send(s, req.data(), static_cast<int>(req.size()), 0);
+        char buf[128];
+        while (recv(s, buf, sizeof(buf), 0) > 0) {}
+    }
+    closesocket(s);
+}
+
+void stop_owned_server() {
+    if (!g_owned_server_proc) return;
+    if (WaitForSingleObject(g_owned_server_proc, 0) == WAIT_TIMEOUT) {
+        TerminateProcess(g_owned_server_proc, 0);
+        WaitForSingleObject(g_owned_server_proc, 1000);
+    }
+    CloseHandle(g_owned_server_proc);
+    g_owned_server_proc = nullptr;
+}
+
+bool probe_python_runner(const std::wstring& exe, const std::wstring& extra_args) {
+    SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
+    HANDLE nul = CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, nullptr);
+    if (nul == INVALID_HANDLE_VALUE) return false;
+    std::wstring cmd = L"\"" + exe + L"\"";
+    if (!extra_args.empty()) cmd += L" " + extra_args;
+    cmd += L" --version";
+    std::vector<wchar_t> buf(cmd.begin(), cmd.end());
+    buf.push_back(L'\0');
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = nul;
+    si.hStdOutput = nul;
+    si.hStdError = nul;
+    PROCESS_INFORMATION pi{};
+    BOOL ok = CreateProcessW(nullptr, buf.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW,
+                             nullptr, nullptr, &si, &pi);
+    CloseHandle(nul);
+    if (!ok) return false;
+    CloseHandle(pi.hThread);
+    DWORD wait = WaitForSingleObject(pi.hProcess, 2000);
+    DWORD code = 1;
+    if (wait == WAIT_OBJECT_0) {
+        GetExitCodeProcess(pi.hProcess, &code);
+    } else {
+        TerminateProcess(pi.hProcess, 1);
+    }
+    CloseHandle(pi.hProcess);
+    return (wait == WAIT_OBJECT_0 && code == 0);
+}
+
+struct WsaGuard {
+    bool active = false;
+    WsaGuard() {
+        WSADATA wsa{};
+        active = (WSAStartup(MAKEWORD(2, 2), &wsa) == 0);
+    }
+    ~WsaGuard() {
+        if (active) WSACleanup();
+    }
+};
+
+} // namespace
+#endif // _WIN32
+
+extern "C" void mlb15_online_ensure_local_server(const char* data_dir) {
+#ifdef _WIN32
+    if (!mlb15_online_is_enabled()) return;
+
+    const std::string host = server_host();
+    if (!iequals(host, "127.0.0.1") && !iequals(host, "localhost")) return;
+
+    const u16 port = server_port();
+    WsaGuard wsa;
+    if (!wsa.active) {
+        std::printf("[mlb15_online] WARNING: WSAStartup failed; continuing in offline mode.\n");
+        _putenv_s("MLB15_LOCAL_SERVER", "");
+        _putenv_s("PS3_NET_ONLINE", "");
+        return;
+    }
+
+    if (is_local_server_listening(port)) {
+        std::printf("[mlb15_online] Local server already listening on 127.0.0.1:%u\n",
+                    static_cast<unsigned>(port));
+        return;
+    }
+
+    wchar_t exe_buf[MAX_PATH * 2]{};
+    DWORD exe_len = GetModuleFileNameW(nullptr, exe_buf, static_cast<DWORD>(sizeof(exe_buf) / sizeof(exe_buf[0])));
+    std::wstring exe_dir = (exe_len > 0) ? win_dir_of(std::wstring(exe_buf, exe_len)) : L"";
+
+    wchar_t cwd_buf[MAX_PATH * 2]{};
+    DWORD cwd_len = GetCurrentDirectoryW(static_cast<DWORD>(sizeof(cwd_buf) / sizeof(cwd_buf[0])), cwd_buf);
+    std::wstring cwd_dir = (cwd_len > 0) ? std::wstring(cwd_buf, cwd_len) : L"";
+
+    std::wstring server_dir;
+    const std::wstring dir_cands[] = {
+        win_join(exe_dir, L"server"),
+        win_join(win_dir_of(exe_dir), L"server"),
+        win_join(cwd_dir, L"server"),
+    };
+    for (const auto& d : dir_cands) {
+        if (!d.empty() && (win_file_exists(win_join(d, L"server.py")) ||
+                           win_file_exists(win_join(d, L"mlb15_server.exe")))) {
+            server_dir = win_absolute(d);
+            break;
+        }
+    }
+
+    std::wstring runner;
+    std::wstring runner_args;
+    bool runner_is_exe = false;
+
+    const std::wstring exe_cands[] = {
+        server_dir.empty() ? L"" : win_join(server_dir, L"mlb15_server.exe"),
+        exe_dir.empty() ? L"" : win_join(exe_dir, L"mlb15_server.exe"),
+    };
+    for (const auto& e : exe_cands) {
+        if (!e.empty() && win_file_exists(e)) {
+            runner = win_absolute(e);
+            runner_is_exe = true;
+            break;
+        }
+    }
+
+    if (runner.empty() && !server_dir.empty() && win_file_exists(win_join(server_dir, L"server.py"))) {
+        std::wstring bundled_py = win_join(server_dir, L"python\\python.exe");
+        if (win_file_exists(bundled_py)) {
+            runner = win_absolute(bundled_py);
+        } else {
+            wchar_t found[MAX_PATH * 2]{};
+            constexpr DWORD found_cap = static_cast<DWORD>(sizeof(found) / sizeof(found[0]));
+            if (SearchPathW(nullptr, L"python.exe", nullptr, found_cap, found, nullptr) &&
+                probe_python_runner(found, L"")) {
+                runner = found;
+            } else if (SearchPathW(nullptr, L"python3.exe", nullptr, found_cap, found, nullptr) &&
+                       probe_python_runner(found, L"")) {
+                runner = found;
+            } else if (SearchPathW(nullptr, L"py.exe", nullptr, found_cap, found, nullptr) &&
+                       probe_python_runner(found, L"-3")) {
+                runner = found;
+                runner_args = L"-3";
+            }
+        }
+    }
+
+    if (runner.empty()) {
+        std::printf("[mlb15_online] WARNING: Local online server runtime not found (missing server/ or Python 3); continuing in offline mode.\n");
+        _putenv_s("MLB15_LOCAL_SERVER", "");
+        _putenv_s("PS3_NET_ONLINE", "");
+        return;
+    }
+
+    // Prefer wide RECOMPLAUNCHER_DATA env when it matches or when data_dir is unset;
+    // otherwise convert data_dir so --data=... overrides RECOMPLAUNCHER_DATA cleanly.
+    std::wstring wdata_dir;
+    const wchar_t* env_rl_data = _wgetenv(L"RECOMPLAUNCHER_DATA");
+    if (data_dir && *data_dir) {
+        std::wstring arg_w = ansi_to_wide(data_dir);
+        if (env_rl_data && *env_rl_data && wide_to_utf8(env_rl_data) == wide_to_utf8(arg_w)) {
+            wdata_dir = env_rl_data;
+        } else {
+            wdata_dir = arg_w;
+        }
+    } else if (env_rl_data && *env_rl_data) {
+        wdata_dir = env_rl_data;
+    }
+
+    std::wstring profile_dir;
+    std::wstring content_dir;
+    std::wstring server_log_path;
+    if (!wdata_dir.empty()) {
+        std::wstring base_srv_data = win_join(win_absolute(wdata_dir), L"server");
+        profile_dir = win_join(base_srv_data, L"profiles");
+        content_dir = win_join(base_srv_data, L"content");
+        server_log_path = win_join(base_srv_data, L"server.log");
+        win_ensure_dir_recursive(base_srv_data);
+    } else {
+        std::wstring base_srv = !server_dir.empty() ? server_dir : exe_dir;
+        profile_dir = win_join(base_srv, L"profiles");
+        content_dir = win_join(base_srv, L"content");
+        server_log_path = win_join(base_srv, L"server.log");
+    }
+    win_ensure_dir_recursive(profile_dir);
+    win_ensure_dir_recursive(content_dir);
+
+    std::wstring work_dir = !server_dir.empty() ? win_dir_of(server_dir) : exe_dir;
+    if (work_dir.empty()) work_dir = server_dir;
+
+    SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
+    HANDLE log = CreateFileW(server_log_path.c_str(), GENERIC_WRITE,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
+                             CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    HANDLE nul = CreateFileW(L"NUL", GENERIC_READ,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
+                             OPEN_EXISTING, 0, nullptr);
+    HANDLE std_out = (log != INVALID_HANDLE_VALUE) ? log : nul;
+
+    // First-run disc asset extraction (non-fatal if it fails).
+    if (!runner_is_exe && !server_dir.empty()) {
+        std::wstring extract_py = win_join(server_dir, L"extract_disc_assets.py");
+        bool need_extract = !win_file_exists(win_join(content_dir, L"live_roster.zip")) ||
+                            !win_file_exists(win_join(content_dir, L"item_data.xml"));
+        if (need_extract && win_file_exists(extract_py)) {
+            const wchar_t* iso_env = _wgetenv(L"PS3_ISO_PATH");
+            const wchar_t* dkey_env = _wgetenv(L"PS3_ISO_DKEY");
+            const wchar_t* vfs_env = _wgetenv(L"PS3_VFS_ROOT");
+            std::wstring src_args;
+            if (iso_env && *iso_env && win_file_exists(iso_env)) {
+                src_args = L" --iso \"" + win_absolute(iso_env) + L"\"";
+                if (dkey_env && *dkey_env) {
+                    src_args += L" --dkey \"" + std::wstring(dkey_env) + L"\"";
+                }
+            } else if (vfs_env && *vfs_env && win_dir_exists(vfs_env)) {
+                std::wstring vfs_abs = win_absolute(vfs_env);
+                if (win_file_exists(win_join(vfs_abs, L"PS3_GAME\\USRDIR\\MLBPS3_GD.WAD")) ||
+                    win_file_exists(win_join(vfs_abs, L"MLBPS3_GD.WAD"))) {
+                    src_args = L" --dump \"" + vfs_abs + L"\"";
+                }
+            }
+            if (!src_args.empty()) {
+                std::wstring ecmd = L"\"" + runner + L"\"";
+                if (!runner_args.empty()) ecmd += L" " + runner_args;
+                ecmd += L" -B \"" + extract_py + L"\" --out \"" + content_dir + L"\"" + src_args;
+                std::vector<wchar_t> ebuf(ecmd.begin(), ecmd.end());
+                ebuf.push_back(L'\0');
+                STARTUPINFOW esi{};
+                esi.cb = sizeof(esi);
+                esi.dwFlags = STARTF_USESTDHANDLES;
+                esi.hStdInput = nul;
+                esi.hStdOutput = std_out;
+                esi.hStdError = std_out;
+                PROCESS_INFORMATION epi{};
+                if (CreateProcessW(nullptr, ebuf.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW,
+                                   nullptr, work_dir.empty() ? nullptr : work_dir.c_str(), &esi, &epi)) {
+                    WaitForSingleObject(epi.hProcess, 30000);
+                    CloseHandle(epi.hThread);
+                    CloseHandle(epi.hProcess);
+                }
+            }
+        }
+    }
+
+    std::wstring scmd = L"\"" + runner + L"\"";
+    if (!runner_is_exe) {
+        if (!runner_args.empty()) scmd += L" " + runner_args;
+        scmd += L" -B \"" + win_join(server_dir, L"server.py") + L"\"";
+    }
+    scmd += L" --port " + std::to_wstring(port) +
+            L" --profile player" +
+            L" --profile-dir \"" + profile_dir + L"\"" +
+            L" --roster-source \"" + content_dir + L"\"";
+    std::wstring services_xml = win_join(content_dir, L"services.xml");
+    if (win_file_exists(services_xml)) {
+        scmd += L" --services-xml \"" + services_xml + L"\"";
+    }
+    const wchar_t* online_id_env = _wgetenv(L"PS3_NP_ONLINE_ID");
+    if (online_id_env && *online_id_env) {
+        scmd += L" --online-id \"" + std::wstring(online_id_env) + L"\"";
+    }
+    scmd += L" --allow-watch-pid";
+
+    std::vector<wchar_t> sbuf(scmd.begin(), scmd.end());
+    sbuf.push_back(L'\0');
+    STARTUPINFOW ssi{};
+    ssi.cb = sizeof(ssi);
+    ssi.dwFlags = STARTF_USESTDHANDLES;
+    ssi.hStdInput = nul;
+    ssi.hStdOutput = std_out;
+    ssi.hStdError = std_out;
+    PROCESS_INFORMATION spi{};
+    BOOL started = CreateProcessW(nullptr, sbuf.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW,
+                                  nullptr, work_dir.empty() ? nullptr : work_dir.c_str(), &ssi, &spi);
+    if (log != INVALID_HANDLE_VALUE) CloseHandle(log);
+    if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
+
+    if (!started) {
+        std::printf("[mlb15_online] WARNING: Failed to spawn local server on 127.0.0.1:%u; continuing in offline mode.\n",
+                    static_cast<unsigned>(port));
+        _putenv_s("MLB15_LOCAL_SERVER", "");
+        _putenv_s("PS3_NET_ONLINE", "");
+        return;
+    }
+
+    CloseHandle(spi.hThread);
+    bool listening = false;
+    for (int i = 0; i < 40; ++i) {
+        if (is_local_server_listening(port)) {
+            listening = true;
+            break;
+        }
+        if (WaitForSingleObject(spi.hProcess, 0) != WAIT_TIMEOUT) break;
+        Sleep(100);
+    }
+
+    if (listening) {
+        g_owned_server_proc = spi.hProcess;
+        std::call_once(g_server_atexit_once, []() { std::atexit(stop_owned_server); });
+        notify_server_watch_pid(port, GetCurrentProcessId());
+        std::printf("[mlb15_online] Auto-started local server on 127.0.0.1:%u\n",
+                    static_cast<unsigned>(port));
+        return;
+    }
+
+    if (WaitForSingleObject(spi.hProcess, 0) == WAIT_TIMEOUT) {
+        TerminateProcess(spi.hProcess, 0);
+        WaitForSingleObject(spi.hProcess, 1000);
+    }
+    CloseHandle(spi.hProcess);
+    std::printf("[mlb15_online] WARNING: Failed to start local server on 127.0.0.1:%u; continuing in offline mode.\n",
+                static_cast<unsigned>(port));
+    _putenv_s("MLB15_LOCAL_SERVER", "");
+    _putenv_s("PS3_NET_ONLINE", "");
+#else
+    (void)data_dir;
+#endif
+}

@@ -270,6 +270,11 @@ if(WIN32)
         winmm
         ws2_32
     )
+    if(MSVC)
+        target_link_options(${PROJECT_NAME} PRIVATE /SUBSYSTEM:WINDOWS /ENTRY:mainCRTStartup)
+    else()
+        target_link_options(${PROJECT_NAME} PRIVATE -mwindows)
+    endif()
 endif()
 
 # ---------------------------------------------------------------------------

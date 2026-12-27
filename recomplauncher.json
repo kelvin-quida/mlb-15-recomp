@@ -30,12 +30,15 @@
     "program": ["MLB15Recomp.exe"],
     "args": [
       "--game={input:game}",
-      "--eboot={input:eboot}"
-    ]
+      "--eboot={input:eboot}",
+      "--online"
+    ],
+    "opens": "game"
   },
   "saves": [
     "{data}/gamedata/dev_hdd0/home/00000001/savedata",
-    "{data}/gamedata/trophies"
+    "{data}/gamedata/trophies",
+    "{data}/server/profiles"
   ],
   "folders": {
     "saves": [{ "path": "{data}/gamedata/dev_hdd0/home/00000001/savedata" }],
@@ -114,14 +117,15 @@
     },
     {
       "id": "edge_hle",
-      "label": "Native Edge Geometry (AVX2)",
+      "label": "Native Edge Geometry (GPU + AVX2)",
       "group": "Advanced",
       "advanced": true,
       "in": "args",
-      "help": "Runs PS3 Edge SPU skinning and animation jobs natively on your CPU. Turn off only for troubleshooting visual glitches.",
+      "help": "Runs PS3 Edge SPU skinning, animation, and culling jobs natively via D3D12 GPU compute and AVX2 CPU paths. Switch to CPU Only or Off only for troubleshooting visual glitches.",
       "choices": [
-        { "label": "On (Default)", "args": [] },
-        { "label": "Off", "args": ["--edge-hle=off"] }
+        { "label": "GPU + AVX2 (Default)", "args": [] },
+        { "label": "CPU Only (AVX2)", "args": ["--edge-hle=cpu"] },
+        { "label": "Off (SPU VM)", "args": ["--edge-hle=off"] }
       ]
     }
   ],
