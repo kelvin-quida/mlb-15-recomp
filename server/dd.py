@@ -2232,14 +2232,18 @@ def _player_xml(card, tag="arena_player", extra=None):
 
 def _card_ui_attrs(card):
     team_id = int(card.get("mlb_team_id", card.get("team_id", 0)))
+    orig_team_id = int(card.get("original_team_id", team_id))
+    is_legend = bool(card.get("i_am_legend", False)) or int(card.get("legend", 0) or 0) == 1
     return {
         "bat_hand": str(card.get("bats", "R") or "R").strip().upper()[:1] or "R",
         "throw_hand": str(card.get("throws", "R") or "R").strip().upper()[:1] or "R",
         "team": team_id,
         # Card template has 31-page widgets (indices 0..29 MLB teams, 30=Free Agent/neutral); -1 wraps to uint8 255.
-        "mlb_team_color": team_id if 0 <= team_id < 30 else 30,
+        "mlb_team_color": team_id if 0 <= team_id < 30 else (orig_team_id if 0 <= orig_team_id < 30 else 30),
         # Card template has 6-page rarity widgets (indices 0..5).
         "rarity_id": max(0, min(5, int(card.get("rarity_id", 1)))),
+        # ItemCard switches to the vintage Legend layout when legend="1".
+        "legend": 1 if is_legend else 0,
     }
 
 
@@ -2437,6 +2441,8 @@ def squad_lineup_xml(profile):
                 "throw_hand": ui_attrs["throw_hand"],
                 "team": ui_attrs["team"],
                 "mlb_team_color": ui_attrs["mlb_team_color"],
+                "rarity_id": ui_attrs["rarity_id"],
+                "legend": ui_attrs["legend"],
                 "rank": int(card.get("rank", card.get("ovr", 75))),
                 "all_positions": _card_all_positions_str(card),
                 "mlb_team_id": int(card.get("mlb_team_id", card.get("team_id", 0))),
@@ -3260,6 +3266,7 @@ def home_panels_roster_xml(profile):
             "team": safe_team,
             "mlb_team_id": raw_team,
             "mlb_team_color": safe_team,
+            "legend": 1 if card.get("i_am_legend") else 0,
         }))
     return elem("roster", {"count": len(rows)}, "".join(rows))
 
@@ -5172,6 +5179,8 @@ def _market_catalog(catalog_items=None, roster_players=None, main_filter="MLB_PL
             price = _market_base_price(p)
             buy_now = price
             sell_now = max(25, int(round(price * 0.85)))
+            p_team_id = int(p.get("mlb_team_id", p.get("team_id", 0)))
+            p_orig_team_id = int(p.get("original_team_id", p_team_id))
             out.append({
                 "id": int(p["id"]),
                 "item_id": int(p["id"]),
@@ -5181,7 +5190,7 @@ def _market_catalog(catalog_items=None, roster_players=None, main_filter="MLB_PL
                 "roster_player_id": int(p.get("roster_player_id", p["id"])),
                 "actionshot_handle": str(p.get("actionshot_handle", "")),
                 "has_actionshot": _bool_str(bool(p.get("has_actionshot", bool(p.get("actionshot_handle"))))),
-                "original_team_id": int(p.get("original_team_id", p.get("mlb_team_id", p.get("team_id", 0)))),
+                "original_team_id": p_orig_team_id,
                 "i_am_legend": _bool_str(bool(p.get("i_am_legend", False))),
                 "legend": 1 if p.get("i_am_legend") else 0,
                 "name": str(p.get("name", "")),
@@ -5193,9 +5202,9 @@ def _market_catalog(catalog_items=None, roster_players=None, main_filter="MLB_PL
                 "ovr": int(p.get("ovr", 70)),
                 "rank": int(p.get("rank", p.get("ovr", 70))),
                 "rarity_id": max(0, min(5, int(p.get("rarity_id", 1)))),
-                "team_id": int(p.get("mlb_team_id", p.get("team_id", 0))),
-                "mlb_team_id": int(p.get("mlb_team_id", p.get("team_id", 0))),
-                "mlb_team_color": int(p.get("mlb_team_id", p.get("team_id", 0))) if 0 <= int(p.get("mlb_team_id", p.get("team_id", 0))) < 30 else 30,
+                "team_id": p_team_id,
+                "mlb_team_id": p_team_id,
+                "mlb_team_color": p_team_id if 0 <= p_team_id < 30 else (p_orig_team_id if 0 <= p_orig_team_id < 30 else 30),
                 "best_buy_price": sell_now,
                 "best_sell_price": buy_now,
                 "buy_now": buy_now,

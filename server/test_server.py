@@ -3731,13 +3731,25 @@ class DiamondDynastyAuditFixTests(unittest.TestCase):
                     self.assertEqual(item.attrib["rarity_id"], "5")
 
                 # 2. Collections calculate & authentic franchise rewards + +5% Stubs bonus
-                for team_abbr, exp_id in (("BAL", "3076"), ("BOS", "3794"), ("DET", "3056"), ("PHI", "3078")):
-                    rc = parse_xml(
+                for team_abbr, exp_id, exp_color in (
+                    ("BAL", "3076", "0"),
+                    ("BOS", "3794", "1"),
+                    ("DET", "3056", "7"),
+                    ("PHI", "3078", "19"),
+                    ("CHC", "3037", "20"),
+                ):
+                    col_root = parse_xml(
                         router.dispatch("arena_collection.view", {"filter_team_name": team_abbr}, {})[0]
-                    ).find("./response/reward_card")
+                    ).find("./response")
+                    rc = col_root.find("./reward_card")
                     self.assertEqual(rc.attrib["roster_player_id"], exp_id)
                     self.assertEqual(rc.attrib["i_am_legend"], "true")
+                    self.assertEqual(rc.attrib["legend"], "1")
                     self.assertEqual(rc.attrib["rarity_id"], "5")
+                    self.assertEqual(rc.attrib["mlb_team_color"], exp_color)
+                    for ac in col_root.findall("./arena_cards/arena_card"):
+                        if ac.attrib.get("i_am_legend") != "true":
+                            self.assertEqual(ac.attrib["legend"], "0")
 
                 prof.data["inventory"] = {}
                 det_pool = [p for p in roster if int(p.get("mlb_team_id", -1)) == 7]
@@ -3758,6 +3770,34 @@ class DiamondDynastyAuditFixTests(unittest.TestCase):
                 self.assertEqual(rm_det.attrib["reward"], "1")
                 self.assertEqual(rm_det.attrib["bonus_pct"], "5")
                 self.assertIn("3056", prof.data["inventory"])
+                rm_det_card = rm_det.find("./reward_card")
+                self.assertEqual(rm_det_card.attrib["legend"], "1")
+                self.assertEqual(rm_det_card.attrib["mlb_team_color"], "7")
+
+                # Claimed Legend emits legend="1" & franchise mlb_team_color in inventory/squad endpoints
+                inv_items = parse_xml(
+                    router.dispatch("inventory.view", {}, {})[0]
+                ).findall("./response/items/item")
+                inv_det = next(it for it in inv_items if it.attrib.get("id") == "3056")
+                self.assertEqual(inv_det.attrib["legend"], "1")
+                self.assertEqual(inv_det.attrib["mlb_team_color"], "7")
+
+                sq_inv = parse_xml(
+                    router.dispatch("arena_squad.view_inventory", {"filter_pos_name": "RF"}, {})[0]
+                ).findall("./response/arena_cards/arena_card")
+                sq_inv_det = next(c for c in sq_inv if c.attrib.get("id") == "3056")
+                self.assertEqual(sq_inv_det.attrib["legend"], "1")
+                self.assertEqual(sq_inv_det.attrib["mlb_team_color"], "7")
+
+                prof.data.setdefault("squad", {})["lineup"] = [3056]
+                prof.save()
+                sq_lineup = parse_xml(
+                    router.dispatch("arena_squad.view_lineup", {}, {})[0]
+                ).findall("./response/arena_lineups/lineup/position")
+                sq_lineup_det = next(p for p in sq_lineup if p.attrib.get("id") == "3056")
+                self.assertEqual(sq_lineup_det.attrib["legend"], "1")
+                self.assertEqual(sq_lineup_det.attrib["mlb_team_color"], "7")
+
                 rm_det2 = parse_xml(
                     router.dispatch("arena_collection.reward_me", {"filter_team_name": "DET"}, {})[0]
                 ).find("./response/collections")
