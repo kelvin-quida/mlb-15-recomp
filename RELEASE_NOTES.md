@@ -1,3 +1,21 @@
+# MLB 15 Recomp 0.9.1
+
+## Much smoother first-time launch & faster Diamond Dynasty menus (up to 92% less shader stutter)
+
+Opening menus or entering Diamond Dynasty for the first time — even on a fresh install with no shader cache — now pauses far less while Direct3D 12 prepares shaders. Vertex shaders and offscreen graphics pipelines now compile asynchronously on background threads across multiple CPU cores, while fragment shaders warm up in parallel ahead of time. In cold-start testing with an empty cache, synchronous shader wait time dropped from **2.37 seconds to 0.19 seconds (−91.8%)** and peak frame hitches dropped by more than half (**544 ms → 251 ms**), while keeping rendered team logos and uniforms accurate.
+
+## Diamond Dynasty Legend cards now display their proper Legend frame and team colors
+
+Fixed an issue where Diamond Dynasty Legend cards (such as Ernie Banks and other franchise Legends) appeared as blank white cards in Collections, Inventory, and Lineups. The local Diamond Dynasty server now emits the official Legend flag and franchise team color metadata expected by the game so Legend card frames, styling, and team colors render correctly.
+
+## Windows download
+
+Download **MLB15Recomp-0.9.1-win64.zip** from the release assets. It includes `MLB15Recomp.exe`, `MLB15Launcher.exe`, the local Diamond Dynasty server with bundled Python 3.13 runtime, the end-user `README.md`, `bat\` scripts, and `recomplauncher.json`.
+
+Runtime: `ps3recomp @ 3b03fa0`.
+
+---
+
 # MLB 15 Recomp 0.9.0
 
 ## Play Diamond Dynasty locally — no Sony servers needed
