@@ -1,4 +1,4 @@
-# Run the existing runtime profilers and collect Windows per-process counters.
+﻿# Run the existing runtime profilers and collect Windows per-process counters.
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$Game,
@@ -7,7 +7,12 @@ param(
     [string]$Eboot,
     [ValidateRange(0, 3600)][int]$StartSecond = 120,
     [ValidateRange(1, 600)][int]$Seconds = 240,
-    [ValidateSet('on', 'off')][string]$EdgeHle,
+    [ValidateSet('on', 'cpu', 'off')][string]$EdgeHle,
+    [ValidateSet('720p', '900p', '1080p', '1440p', '4k')][string]$Resolution,
+    [switch]$Fullscreen,
+    [ValidateRange(0, 16)][int]$Aniso = 8,
+    [switch]$Online,
+    [string]$ModeLabel,
     [switch]$Preview,
     [switch]$NoVsync,
     [switch]$UnlockFps,
@@ -58,13 +63,56 @@ if ($Deep) {
     $settings.SPURS_EF_STATS = '1'
     $settings.EDGE_HLE_STATS = '1'
 }
-$arguments = '--eboot "{0}" --game "{1}" --data "{2}" --windowed' -f $eboot, $gamePath, $dataPath
+$winFlag = if ($Fullscreen) { '--fullscreen' } else { '--windowed' }
+$arguments = '--eboot "{0}" --game "{1}" --data "{2}" {3} --aniso={4}' -f $eboot, $gamePath, $dataPath, $winFlag, $Aniso
+if ($Resolution) { $arguments += " --resolution=$Resolution" }
+if ($Online) { $arguments += ' --online' }
 if ($UnlockFps) { $arguments += ' --unlock-fps' }
 elseif ($NoVsync) { $arguments += ' --vsync off --flip-pacing adaptive' }
 if ($EdgeHle) {
     $arguments += " --edge-hle $EdgeHle"
     $settings.EDGE_HLE_STATS = '1'
 }
+
+$fpsModeLabel = if ($UnlockFps) { 'Unlocked FPS (--unlock-fps)' } elseif ($NoVsync) { '60 FPS Cap (VSync Off)' } else { '60 FPS Cap (VSync On)' }
+$edgeLabel = if ($EdgeHle -eq 'off') { 'Off (SPU VM)' } elseif ($EdgeHle -eq 'cpu') { 'CPU Only (AVX2)' } else { 'GPU + AVX2' }
+$resLabel = if ($Resolution) { $Resolution } else { '720p' }
+$winLabel = if ($Fullscreen) { 'Borderless Fullscreen' } else { 'Windowed' }
+$cpuName = 'Unknown'
+$gpuName = 'Unknown'
+try {
+    $cpuObj = Get-CimInstance -ClassName Win32_Processor -ErrorAction Stop | Select-Object -First 1
+    if ($cpuObj -and $cpuObj.Name) { $cpuName = ($cpuObj.Name -replace '\s+', ' ').Trim() }
+} catch {}
+try {
+    $allGpus = @(Get-CimInstance -ClassName Win32_VideoController -ErrorAction Stop)
+    $virtRx = 'Parsec|Virtual|Basic|Microsoft|Remote|RDP|Citrix|Meta|Idd|Spacedesk|Sunshine'
+    $igpuRx = 'Radeon\(TM\) Graphics|UHD Graphics|Iris|Vega'
+    $pciPhysical = @($allGpus | Where-Object { $_.PNPDeviceID -like 'PCI\*' -and $_.Name -notmatch $virtRx })
+    $discrete = @($pciPhysical | Where-Object { $_.Name -notmatch $igpuRx })
+    $picked = if ($discrete.Count -gt 0) { $discrete[0] }
+              elseif ($pciPhysical.Count -gt 0) { $pciPhysical[0] }
+              else {
+                  $nonVirt = @($allGpus | Where-Object { $_.Name -notmatch $virtRx })
+                  if ($nonVirt.Count -gt 0) { $nonVirt[0] } elseif ($allGpus.Count -gt 0) { $allGpus[0] } else { $null }
+              }
+    if ($picked -and $picked.Name) { $gpuName = ($picked.Name -replace '\s+', ' ').Trim() }
+} catch {}
+@(
+    "Timestamp: $((Get-Date).ToString('yyyy-MM-dd HH:mm:ss'))"
+    "Executable: $exePath"
+    "CPU: $cpuName"
+    "GPU: $gpuName"
+    "GameMode: $(if ($ModeLabel) { $ModeLabel } else { 'Unspecified' })"
+    "Resolution: $resLabel"
+    "WindowMode: $winLabel"
+    "FpsMode: $fpsModeLabel"
+    "EdgeHLE: $edgeLabel"
+    "Aniso: ${Aniso}x"
+    "Online: $([bool]$Online)"
+    "StartSecond: $StartSecond"
+    "Seconds: $Seconds"
+) | Set-Content -LiteralPath (Join-Path $capture 'bench_meta.txt') -Encoding utf8
 $previous = @{}
 $windowStyle = if ($Hidden) { 'Hidden' } else { 'Normal' }
 $clock = [Diagnostics.Stopwatch]::StartNew()
