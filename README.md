@@ -56,7 +56,7 @@ Using the **[ps3recomp](https://github.com/sp00nznet/ps3recomp)** toolchain (for
 **Latest Release: [`v0.9.2`](RELEASE_NOTES.md)** — **Stage 6 / 6: Feature-Complete & Native Polish (In Progress)**\
 Pinned runtime: `ps3recomp @ 3b03fa0` (branch `codex/mlb-recomp`).
 
-Offline modes and solo Diamond Dynasty are playable end-to-end on Windows x64. Active development focuses on shader/rendering edge-case polish and controller hardware testing.
+Offline modes and solo Diamond Dynasty are playable end-to-end on Windows x64. Active development focuses on shader/rendering edge-case polish, controller hardware testing, and local **Online Franchise** support (in progress, not yet included in `v0.9.2`).
 
 | Stage | Status | Summary |
 | --- | --- | --- |
@@ -86,6 +86,7 @@ Offline modes and solo Diamond Dynasty are playable end-to-end on Windows x64. A
 
 ### Experimental / In-Progress
 
+- **Online Franchise (Local Server)** *(in development, not yet released in `v0.9.2`)*: Planned SQLite-backed local franchise mode focusing first on a solo MVP (league creation, roster import, CPU teams, sliders, scheduling, Play vs CPU, stats, and standings).
 - **Unlocked FPS (`--unlock-fps`):** Functional in testing on `BCUS00236` v01.00; remains opt-in because timing edge cases across all game modes have not been exhaustively audited.
 - **`-DMLB15_FAST_PPU=ON` CMake Option:** Enables `PPU_FAST_FP` and AVX2 on lifted PPU code for developers; opt-in because it can alter NaN handling.
 
@@ -102,7 +103,7 @@ Statuses reflect verified evidence in `RELEASE_NOTES.md`, `docs/ONLINE_SERVER.md
 | **Road to the Show (RTTS)** | **Playable** | Save/load and training upgrades verified after the `v0.6.1` fix. |
 | **Season (Offline)** | **Playable** | Covered by offline playable modes and save/load path. |
 | **Diamond Dynasty (Solo / Local Server)** | **Playable** | Play vs CPU (30 MLB teams), Extra Innings (6 CPU teams), packs, 30 Legends, Collections, offline Marketplace fills, 66 stadiums, Dynasty Player, equipment/sponsorships, uniforms/logos, daily login stamps, 16 achievements, and 2015 boxscore/player stats. |
-| **Online Franchise** | **Unsupported** | Not currently implemented in the local server. |
+| **Online Franchise (Local Server)** | **Experimental** | *In development (not yet in `v0.9.2` release).* Solo MVP in progress. |
 | **Postseason / Home Run Derby / Practice** | **Untested** | Not individually documented in release validation logs. |
 | **Online PvP / Head-to-Head / PSN Leaderboards** | **Unsupported** | Official Sony servers are offline; the local server is loopback solo-only. |
 | **PSN Store / Real-Money Stubs** | **Unsupported** | `sceNpCommerce2` is stubbed (`CELL_ENOSYS`); Stubs are earned locally in solo DD. |
@@ -213,7 +214,7 @@ Official PlayStation Network servers for *MLB 15: The Show* are shut down. **MLB
 - **Architecture:** When `--online` (or `MLB15_LOCAL_SERVER=1`) is set, `src/online/mlb15_online.cpp` redirects PS3 `cellHttp` / `cellNetCtl` / `sceNp` / `cellSsl` calls to `http://127.0.0.1:10215` (HTTP/1.1 XML REST, 319+ routes from `services.xml`) alongside a TCP **`989fls`** session server on `127.0.0.1:10216` using pure-Python FIPS-197 AES-256-ECB framing.
 - **Automatic disc asset extraction:** On first launch, `server/extract_disc_assets.py` reads `live_roster.zip` (**1,297 real 2015 MLB players**), `item_data.xml` (**66 stadiums, 68 equipment items, 27 sponsorships**), and `services.xml` directly from your own game disc into `server/content/` (gitignored).
 - **Diamond Dynasty features:** Stubs & Tickets, Pack Shop, My Squad & Lineup/Rotation, Dynasty Player creation/training/gear bonuses, custom uniforms & logos (with defaults & ETag/304), all **30 official MLB 15 Legends** & **Collections** (`+5%` postgame Stubs bonus per completed collection), Marketplace with instant trades & simulated offline order fills, 66 unlockable stadiums, Play vs CPU (all 30 MLB teams, difficulty-weighted postgame picks), Extra Innings (6 CPU teams, Elo/Standings), 9-day daily login stamp cycle, 16 achievements, pitcher energy recovery, and real 2015 boxscore/player stats.
-- **Limitations:** Solo/local loopback only — **no** online PvP/Head-to-Head matchmaking, no community vaults, and no PSN Store.
+- **Limitations:** Solo/local loopback only — **no** online PvP/Head-to-Head matchmaking, no community vaults, and no PSN Store. Local **Online Franchise** support is currently in development and not yet included in `v0.9.2`.
 
 See [docs/ONLINE_SERVER.md](docs/ONLINE_SERVER.md) for protocol comparisons, server flags, and CLI usage.
 
@@ -340,6 +341,7 @@ Grounded in current repository state (`RELEASE_NOTES.md`, `docs/ONLINE_SERVER.md
 
 - Continue Stage 6 shader and rendering edge-case polish in the D3D12 RSX backend.
 - Complete physical hardware testing for DualSense, DualShock 4, and DualShock 3 controllers.
+- Finish and release the local **Online Franchise** Solo MVP, then expand beyond core MVP features.
 - Expand automated verification and formal hardware/mode compatibility testing (including untested modes such as Postseason, Home Run Derby, and Practice).
 
 ---
